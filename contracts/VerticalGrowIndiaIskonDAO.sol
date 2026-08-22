@@ -38,7 +38,7 @@ contract VerticalGrowIndiaIskonDAO {
     IBindingCurveToken public immutable obsToken;
     IERC20 public immutable obsVaultToken;
 
-    string public constant DAO_MISSION = "Vertical Grow India ISKCON DAO establishes fully off-grid vertical grows, battery storage, and atmospheric water generation facilities in India, donated 100 percent free and nonprofit to ISKCON.";
+    string public constant DAO_MISSION = unicode"Vertical Grow India ISKCON DAO establishes fully off-grid vertical grows, battery storage, and atmospheric water generation facilities in India, donated 100 percent free and nonprofit to ISKCON. Strictly adherent to Ahimsa (no animal killing/harm) with pure Ayurvedic kitchen ingredients: organic basmati rice, yellow mung dal, pure cow ghee, turmeric, cumin, coriander, fennel, fresh seasonal organic vegetables, paneer, cardamom, and spring well water.";
 
     uint256 public constant FUNDING_GOAL_DAI = 5_000_000_000 * 10**18;
     uint256 public constant MONTHLY_LP_GRANT = 100 * 10**18;
