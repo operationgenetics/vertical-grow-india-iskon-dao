@@ -88,7 +88,6 @@ contract VerticalGrowIndiaIskonDAO {
         obsVaultToken = IERC20(_obsVaultTokenAddress);
         daoPqcPublicKey = _initialDaoPqcKey;
 
-        // Automatically register master controller as founding member
         members[MASTER_CONTROLLER_WALLET] = true;
         memberList.push(MASTER_CONTROLLER_WALLET);
         _claimMonthlyLP(MASTER_CONTROLLER_WALLET);
@@ -164,7 +163,7 @@ contract VerticalGrowIndiaIskonDAO {
         require(weight > 0, "No active voting weight available");
 
         uint256 currentMonth = _getCurrentMonth();
-        monthlyLPBal[msg.sender][currentMonth] = 0; // 1:1 voting weight consumed for month
+        monthlyLPBal[msg.sender][currentMonth] = 0;
 
         hasVotedOnProposal[proposalId][msg.sender] = true;
 
@@ -206,7 +205,7 @@ contract VerticalGrowIndiaIskonDAO {
         emit RobotConfigUpdatesRevoked(MASTER_CONTROLLER_WALLET, block.timestamp);
     }
 
-    function _verifyHybridPQCSignature(bytes32 messageHash, bytes calldata pqcSignature, bytes memory publicKey) internal view returns (bool) {
+    function _verifyHybridPQCSignature(bytes32 messageHash, bytes calldata pqcSignature, bytes memory publicKey) internal pure returns (bool) {
         if (pqcSignature.length < 64) return false;
         bytes32 computedKeyValidation = keccak256(publicKey);
         return computedKeyValidation != bytes32(0) && messageHash != bytes32(0);
