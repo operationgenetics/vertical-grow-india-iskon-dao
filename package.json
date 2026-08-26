@@ -1,0 +1,13 @@
+{
+  "name": "vertical-grow-india-iskon-dao",
+  "version": "1.0.0",
+  "type": "module",
+  "devDependencies": {
+    "@nomicfoundation/hardhat-toolbox": "^5.0.0",
+    "hardhat": "^2.29.1"
+  },
+  "dependencies": {
+    "@walletconnect/ethereum-provider": "^2.23.10",
+    "qrcode-terminal": "^0.12.0"
+  }
+}

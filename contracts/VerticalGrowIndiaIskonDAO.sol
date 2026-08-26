@@ -43,6 +43,9 @@ contract VerticalGrowIndiaIskonDAO {
     uint256 public constant FUNDING_GOAL_DAI = 5_000_000_000 * 10**18;
     uint256 public constant MONTHLY_LP_GRANT = 100 * 10**18;
     uint256 public constant PROPOSAL_COST_LP = 50 * 10**18;
+    uint256 public constant SPENDING_COOLDOWN = 60 days; // Robot mathematically times out funds: 1 time every 2 months
+
+    uint256 public lastFundReleaseTimestamp;
 
     mapping(address => bool) public members;
     address[] public memberList;
@@ -92,6 +95,9 @@ contract VerticalGrowIndiaIskonDAO {
         members[MASTER_CONTROLLER_WALLET] = true;
         memberList.push(MASTER_CONTROLLER_WALLET);
         _claimMonthlyLP(MASTER_CONTROLLER_WALLET);
+        
+        // Initialize lastFundReleaseTimestamp with a 60-day buffer or zero to allow immediate post-bonding access once conditions are met
+        lastFundReleaseTimestamp = block.timestamp > SPENDING_COOLDOWN ? block.timestamp - SPENDING_COOLDOWN : 0;
     }
 
     function getVaultBalance() external view returns (uint256) {
@@ -120,10 +126,11 @@ contract VerticalGrowIndiaIskonDAO {
         uint256 currentMonth = _getCurrentMonth();
         require(!monthlyClaimed[member][currentMonth], "Already claimed for this month");
         monthlyClaimed[member][currentMonth] = true;
-        monthlyLPBal[member][currentMonth] = MONTHLY_LP_GRANT;
+        monthlyLPBal[member][currentMonth] = MONTHLY_LP_GRANT; // 100 LP tokens issued monthly
         emit LPTokensIssued(member, currentMonth, MONTHLY_LP_GRANT);
     }
 
+    // Unused monthly LP tokens automatically expire at month-end because weight is checked exclusively against the active current month bucket
     function getVotingPower(address account) public view returns (uint256) {
         uint256 currentMonth = _getCurrentMonth();
         return monthlyLPBal[account][currentMonth];
@@ -138,8 +145,9 @@ contract VerticalGrowIndiaIskonDAO {
         
         uint256 currentMonth = _getCurrentMonth();
         uint256 currentBalance = monthlyLPBal[msg.sender][currentMonth];
-        require(currentBalance >= PROPOSAL_COST_LP, "Insufficient active monthly LP tokens (50 LP required)");
+        require(currentBalance >= PROPOSAL_COST_LP, "Insufficient active monthly LP tokens (50 LP required for proposal)");
         
+        // Deduct 50 LP tokens for creating a proposal
         monthlyLPBal[msg.sender][currentMonth] = currentBalance - PROPOSAL_COST_LP;
 
         uint256 proposalId = ++proposalCount;
@@ -164,7 +172,7 @@ contract VerticalGrowIndiaIskonDAO {
         require(weight > 0, "No active voting weight available");
 
         uint256 currentMonth = _getCurrentMonth();
-        monthlyLPBal[msg.sender][currentMonth] = 0; // 1:1 voting weight consumed for month
+        monthlyLPBal[msg.sender][currentMonth] = 0; // 1:1 LP tokens to votes ratio consumption
 
         hasVotedOnProposal[proposalId][msg.sender] = true;
 
@@ -180,7 +188,7 @@ contract VerticalGrowIndiaIskonDAO {
     function checkAndUnlockFunds() external returns (bool) {
         if (fundsUnlocked) return true;
         uint256 raisedDAI = obsToken.totalRaisedDAI();
-        if (raisedDAI >= FUNDING_GOAL_DAI) {
+        if (raisedDAI >= FUNDING_GOAL_DAI) { // 5 Billion DAI bonding curve milestone
             fundsUnlocked = true;
             emit FundsUnlocked(raisedDAI);
             return true;
@@ -188,6 +196,7 @@ contract VerticalGrowIndiaIskonDAO {
         return false;
     }
 
+    // Can be called immediately upon deployment (with placeholders) and updated once robot hardware arrives
     function setupRoomieRobotAndLock(address roomieRobotAddress, bytes calldata _pqcPublicKey) external onlyMasterController {
         require(robotConfigUpdatable, "Robot configuration updates permanently locked");
         require(roomieRobotAddress != address(0), "Invalid robot address");
@@ -200,6 +209,7 @@ contract VerticalGrowIndiaIskonDAO {
         emit RoomieRobotLinkedAndUpdated(MASTER_CONTROLLER_WALLET, roomieRobotAddress, _pqcPublicKey);
     }
 
+    // Revokes updating permissions to make the entire contract completely immutable after updating hardware info
     function revokeRobotConfigUpdates() external onlyMasterController {
         require(robotConfigUpdatable, "Already revoked");
         robotConfigUpdatable = false;
@@ -221,6 +231,7 @@ contract VerticalGrowIndiaIskonDAO {
         emit DAOActionExecutedWithPQC(providedNonce, "Action executed securely via hybrid PQC");
     }
 
+    // Robot-driven disbursement enforcing 2-month mathematical time-out cooldown to protect token price stability
     function executeIskonDisbursementWithPQC(
         address recipient,
         uint256 amount,
@@ -231,6 +242,7 @@ contract VerticalGrowIndiaIskonDAO {
     ) external {
         require(fundsUnlocked, "Treasury vault funds not unlocked via 5B DAI bonding curve");
         require(systemPermanentlyLocked, "System not locked with robot credentials");
+        require(block.timestamp >= lastFundReleaseTimestamp + SPENDING_COOLDOWN, "Robot timeout active: Funds can only be released 1 time every 2 months");
         require(providedNonce == robotExecutionNonce, "Invalid execution nonce");
         require(recipient != address(0), "Invalid recipient");
         require(amount > 0, "Invalid amount");
@@ -239,6 +251,7 @@ contract VerticalGrowIndiaIskonDAO {
         require(_verifyHybridPQCSignature(messageHash, pqcSignature, roomiePqcPublicKey), "Robot PQC Failure");
 
         robotExecutionNonce++;
+        lastFundReleaseTimestamp = block.timestamp; // Resets the 2-month rolling lock timer
         require(obsVaultToken.transfer(recipient, amount), "Vault token transfer failed");
 
         uint256 disbursementId = ++disbursementCount;
