@@ -1,0 +1,83 @@
+{
+  "_format": "hh-sol-cache-2",
+  "files": {
+    "/workspaces/vertical-grow-india-iskon-dao/contracts/VerticalGrowIndiaIskonDAO.sol": {
+      "lastModificationDate": 1788363339641,
+      "contentHash": "bd42a37a9308b9b8110030d0cdcc1404",
+      "sourceName": "contracts/VerticalGrowIndiaIskonDAO.sol",
+      "solcConfig": {
+        "version": "0.8.28",
+        "settings": {
+          "optimizer": {
+            "enabled": true,
+            "runs": 200
+          },
+          "viaIR": true,
+          "evmVersion": "paris",
+          "outputSelection": {
+            "*": {
+              "*": [
+                "abi",
+                "evm.bytecode",
+                "evm.deployedBytecode",
+                "evm.methodIdentifiers",
+                "metadata"
+              ],
+              "": [
+                "ast"
+              ]
+            }
+          }
+        }
+      },
+      "imports": [],
+      "versionPragmas": [
+        "^0.8.24"
+      ],
+      "artifacts": [
+        "IBindingCurveToken",
+        "IERC20",
+        "VerticalGrowIndiaIskonDAO"
+      ]
+    },
+    "/workspaces/vertical-grow-india-iskon-dao/contracts/MockTokens.sol": {
+      "lastModificationDate": 1788362955189,
+      "contentHash": "e87b0b58b9618cf943ac7c93f7bbd464",
+      "sourceName": "contracts/MockTokens.sol",
+      "solcConfig": {
+        "version": "0.8.28",
+        "settings": {
+          "optimizer": {
+            "enabled": true,
+            "runs": 200
+          },
+          "viaIR": true,
+          "evmVersion": "paris",
+          "outputSelection": {
+            "*": {
+              "*": [
+                "abi",
+                "evm.bytecode",
+                "evm.deployedBytecode",
+                "evm.methodIdentifiers",
+                "metadata"
+              ],
+              "": [
+                "ast"
+              ]
+            }
+          }
+        }
+      },
+      "imports": [],
+      "versionPragmas": [
+        "^0.8.24"
+      ],
+      "artifacts": [
+        "MockBindingCurve",
+        "MockERC20Vault",
+        "MockOBSCombined"
+      ]
+    }
+  }
+}

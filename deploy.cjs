@@ -72,10 +72,17 @@ async function main() {
         signer
     );
 
-    const vaultTokenArg = "0x2D8760e2877148d239a54952A458710553B2B54b";
-    const initialDaoPqcKey = "0x0000000000000000000000000000000000000000000000000000000000000001";
+    // ── No manual entry needed: all hardcoded addresses are inside the contract ──
+    // OBS token (vault + bonding curve) at 0x2D8760e2877148d239a54952A458710553B2B54b – hardcoded in contract
+    // MASTER_CONTROLLER_WALLET at 0xaF570ce3b32D765b1236635B0f541a7487A1fB8e – hardcoded in contract
+    // Just ensure correct file path (artifacts/contracts/VerticalGrowIndiaIskonDAO.sol/VerticalGrowIndiaIskonDAO.json) and sign with MetaMask via WalletConnect.
+    const vaultTokenArg = "0x2D8760e2877148d239a54952A458710553B2B54b"; // OBS token = vault + bonding curve
+    const initialDaoPqcKey = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; // placeholder PQC key (32 bytes) – update later via setupRoomieRobotAndLock when Roomie MCU hardware arrives; biometric never on-chain, only pubkey
 
     console.log("Preparing deployment transaction with fixed constructor arguments...");
+    console.log(`  OBS_TOKEN (vault+bonding curve): ${vaultTokenArg} (hardcoded)`);
+    console.log(`  MASTER_CONTROLLER: 0xaF570ce3b32D765b1236635B0f541a7487A1fB8e (hardcoded, can call setupRoomieRobotAndLock immediately after deploy)`);
+    console.log(`  Initial DAO PQC placeholder: ${initialDaoPqcKey} (updatable until revokeRobotConfigUpdates)`);
     
     // Explicitly set gas parameters to prevent MetaMask estimation errors / high fee warnings
     const deployTx = await factory.getDeployTransaction(vaultTokenArg, initialDaoPqcKey, {
@@ -108,6 +115,12 @@ async function main() {
     console.log(`Deployment Successful on Arbitrum One!`);
     console.log(`VerticalGrowIndiaIskonDAO Address: ${contractAddress}`);
     console.log(`==========================================\n`);
+    console.log(`NEXT STEPS (off-grid, fully on-chain, no extra config needed):`);
+    console.log(`1. Immediately call setupRoomieRobotAndLock(roomieAddress, pqcPubKey) from MASTER_CONTROLLER_WALLET (0xaF570ce3b32D765b1236635B0f541a7487A1fB8e) – can use placeholder now.`);
+    console.log(`2. When Roomie humanoid + hybrid PQC MCU arrives: call setupRoomieRobotAndLock(realRobot, realPqcPubKey) again from same wallet to update (biometric stays on MCU, only pubkey on-chain).`);
+    console.log(`3. Then call revokeRobotConfigUpdates() from same wallet to make entire contract immutable.`);
+    console.log(`4. DAO holds OBS vault; funds auto-unlock when OBS bonding curve hits 5B DAI (totalRaisedDAI). Robots enforce 60-day timeout (1 disbursement per 2 months) + hardcoded mission: offgrid vertical grows India, battery, AWG, donated free to ISKON.`);
+    console.log(`   – 100 LP monthly (expire EOM), 50 LP to propose, 1:1 vote, facility allowlist enforced, missionLog required.`);
 
     try {
         await wcProvider.disconnect();
