@@ -43,7 +43,16 @@ contract VerticalGrowIndiaIskonDAOTest is Test {
 
     function test_DeploymentConstants() public view {
         assertEq(dao.MASTER_CONTROLLER_WALLET(), masterController);
-        assertEq(dao.OBS_TOKEN_ADDRESS(), 0x2D8760e2877148d239a54952A458710553B2B54b);
+        assertEq(dao.OBS_TOKEN_ADDRESS(), 0x0EBa7906FbEF9cba9B18A25e407A004A7dd9eAc8);
+        assertEq(dao.PQC_WOTS_VERIFIER(), 0x13C5E242e0dE4edB17Eba6eB466Fb8Cda6440c92);
+        assertEq(dao.DORMS_PER_FACILITY(), 10_000);
+        assertFalse(dao.membershipOpen());
+        assertEq(dao.ALLOWED_INGREDIENT_COUNT(), 114);
+        assertTrue(dao.isAllowedIngredient("Jackfruit"));
+        assertTrue(dao.isAllowedIngredient("Turmeric"));
+        assertTrue(dao.isAllowedIngredient("Nannochloropsis oceanica"));
+        assertFalse(dao.isAllowedIngredient("Jack"));
+        assertFalse(dao.isAllowedIngredient("Plastic"));
         assertEq(dao.FUNDING_GOAL_DAI(), 5_000_000_000 * 10**18);
         assertEq(dao.MONTHLY_LP_GRANT(), 100 * 10**18);
         assertEq(dao.PROPOSAL_COST_LP(), 50 * 10**18);
@@ -53,6 +62,7 @@ contract VerticalGrowIndiaIskonDAOTest is Test {
 
     function test_MemberJoinAndMonthlyLpExpiry() public {
         address newMember = address(0x111);
+        vm.prank(masterController); dao.approveMember(newMember);
         vm.prank(newMember);
         dao.joinDAO();
         assertEq(dao.getVotingPower(newMember), 100 * 10**18);
@@ -66,11 +76,13 @@ contract VerticalGrowIndiaIskonDAOTest is Test {
 
     function test_ProposalCostAndWeightedVoting() public {
         address member = address(0x111);
+        vm.prank(masterController); dao.approveMember(member);
         vm.prank(member); dao.joinDAO();
         vm.prank(member); dao.createProposal("OFFGRID VERTICAL GROW INDIA ISKON solar", 100 ether, 7);
         assertEq(dao.getVotingPower(member), 50 * 10**18);
         // Second member votes
         address voter = address(0x222);
+        vm.prank(masterController); dao.approveMember(voter);
         vm.prank(voter); dao.joinDAO();
         vm.prank(voter); dao.vote(1, true);
         assertEq(dao.getVotingPower(voter), 0);
@@ -81,6 +93,7 @@ contract VerticalGrowIndiaIskonDAOTest is Test {
 
     function test_ProposalMissionAlignmentEnforced() public {
         address m = address(0x333);
+        vm.prank(masterController); dao.approveMember(m);
         vm.prank(m); dao.joinDAO();
         vm.expectRevert("Proposal must align with off-grid ISKON mission");
         vm.prank(m); dao.createProposal("random no keywords here proposal", 10 ether, 7);
@@ -113,6 +126,7 @@ contract VerticalGrowIndiaIskonDAOTest is Test {
         vm.prank(masterController);
         dao.updateDaoPqcPublicKey(newKey);
         assertEq(dao.daoPqcPublicKey(), newKey);
+        vm.prank(masterController); dao.setupRoomieRobotAndLock(roomieBot, roomiePqcKey);
         vm.prank(masterController); dao.revokeRobotConfigUpdates();
         vm.expectRevert("Configuration permanently locked");
         vm.prank(masterController); dao.updateDaoPqcPublicKey(newKey);
@@ -177,40 +191,54 @@ contract VerticalGrowIndiaIskonDAOTest is Test {
         vm.prank(masterController);
         dao.setupRoomieRobotAndLock(derived, roomiePqcKey);
 
+        // Approved proposal (production: every disbursement must link to one)
+        uint256 linkedId = 1;
+        vm.prank(masterController); dao.approveMember(address(0x111));
+        vm.prank(address(0x111)); dao.joinDAO();
+        vm.prank(address(0x111)); dao.createProposal("OFFGRID VERTICAL GROW INDIA ISKON solar", 100 ether, 1);
+        vm.prank(address(0x111)); dao.vote(1, true);
+        vm.warp(block.timestamp + 2 days);
+
         string memory facilityTag = "VERTICAL_GROW_INDIA_OFFGRID";
         string memory missionLog = "OFFGRID VERTICAL GROW INDIA ISKON battery atmospheric water donated free";
         uint256 amount = 100 ether;
         uint256 nonce = dao.robotExecutionNonce();
-        bytes32 messageHash = keccak256(abi.encodePacked(derived, iskonFacility, amount, facilityTag, nonce, missionLog, uint256(0)));
+        bytes32 messageHash = keccak256(abi.encodePacked(derived, iskonFacility, amount, facilityTag, nonce, missionLog, uint256(linkedId));
         bytes32 ethHash = keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", messageHash));
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(roomiePriv, ethHash);
         bytes memory ecdsa = abi.encodePacked(r, s, v);
-        bytes memory hybridSig = abi.encodePacked(bytes32(0xababababababababababababababababababababababababababababababababab), bytes32(0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd), ecdsa); // 64 dummy +65
+        bytes memory hybridSig = abi.encodePacked(bytes32(keccak256(roomiePqcKey)), bytes32(0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd), ecdsa); // 64 dummy +65
 
         // First disbursement should succeed (prank as derived robot)
         vm.prank(derived);
-        dao.executeIskonDisbursementWithPQC(iskonFacility, amount, facilityTag, nonce, missionLog, hybridSig, 0);
+        dao.executeIskonDisbursementWithPQC(iskonFacility, amount, facilityTag, nonce, missionLog, hybridSig, linkedId);
         assertEq(dao.disbursementCount(), 1);
         // Second immediate should fail timeout
         nonce = dao.robotExecutionNonce();
-        messageHash = keccak256(abi.encodePacked(derived, iskonFacility, amount, facilityTag, nonce, missionLog, uint256(0)));
+        messageHash = keccak256(abi.encodePacked(derived, iskonFacility, amount, facilityTag, nonce, missionLog, uint256(linkedId));
         ethHash = keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", messageHash));
         (v, r, s) = vm.sign(roomiePriv, ethHash);
         ecdsa = abi.encodePacked(r, s, v);
-        hybridSig = abi.encodePacked(bytes32(0xababababababababababababababababababababababababababababababababab), bytes32(0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd), ecdsa);
+        hybridSig = abi.encodePacked(bytes32(keccak256(roomiePqcKey)), bytes32(0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd), ecdsa);
         vm.expectRevert("Robot timeout active: Funds can only be released 1 time every 2 months");
         vm.prank(derived);
-        dao.executeIskonDisbursementWithPQC(iskonFacility, amount, facilityTag, nonce, missionLog, hybridSig, 0);
+        dao.executeIskonDisbursementWithPQC(iskonFacility, amount, facilityTag, nonce, missionLog, hybridSig, linkedId);
         // Warp 61 days
         vm.warp(block.timestamp + 61 days);
+
+        vm.prank(address(0x111)); dao.claimMonthlyLP();
+        vm.prank(address(0x111)); dao.createProposal("OFFGRID VERTICAL GROW INDIA ISKON solar", 100 ether, 1);
+        vm.prank(address(0x111)); dao.vote(2, true);
+        vm.warp(block.timestamp + 2 days);
+        linkedId = 2;
         nonce = dao.robotExecutionNonce();
-        messageHash = keccak256(abi.encodePacked(derived, iskonFacility, amount, facilityTag, nonce, missionLog, uint256(0)));
+        messageHash = keccak256(abi.encodePacked(derived, iskonFacility, amount, facilityTag, nonce, missionLog, uint256(linkedId));
         ethHash = keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", messageHash));
         (v, r, s) = vm.sign(roomiePriv, ethHash);
         ecdsa = abi.encodePacked(r, s, v);
-        hybridSig = abi.encodePacked(bytes32(0xababababababababababababababababababababababababababababababababab), bytes32(0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd), ecdsa);
+        hybridSig = abi.encodePacked(bytes32(keccak256(roomiePqcKey)), bytes32(0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd), ecdsa);
         vm.prank(derived);
-        dao.executeIskonDisbursementWithPQC(iskonFacility, amount, facilityTag, nonce, missionLog, hybridSig, 0);
+        dao.executeIskonDisbursementWithPQC(iskonFacility, amount, facilityTag, nonce, missionLog, hybridSig, linkedId);
         assertEq(dao.disbursementCount(), 2);
     }
 
@@ -228,7 +256,7 @@ contract VerticalGrowIndiaIskonDAOTest is Test {
         bytes32 h = keccak256(abi.encodePacked(derived, iskonFacility, uint256(10 ether), badFacility, nonce, goodMission, uint256(0)));
         bytes32 eth = keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", h));
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(priv, eth);
-        bytes memory sig = abi.encodePacked(bytes32(0xababababababababababababababababababababababababababababababababab), bytes32(0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd), abi.encodePacked(r,s,v));
+        bytes memory sig = abi.encodePacked(bytes32(keccak256(roomiePqcKey)), bytes32(0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd), abi.encodePacked(r,s,v));
         vm.expectRevert("Facility not in hardcoded off-grid ISKON allowlist");
         vm.prank(derived); dao.executeIskonDisbursementWithPQC(iskonFacility, 10 ether, badFacility, nonce, goodMission, sig, 0);
     }
@@ -236,6 +264,8 @@ contract VerticalGrowIndiaIskonDAOTest is Test {
     function test_WeightedVoting1To1() public {
         address a = address(0x111);
         address b = address(0x222);
+        vm.prank(masterController); dao.approveMember(a);
+        vm.prank(masterController); dao.approveMember(b);
         vm.prank(a); dao.joinDAO();
         vm.prank(b); dao.joinDAO();
         // a creates proposal costing 50

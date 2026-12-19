@@ -32,6 +32,8 @@ contract MockBindingCurve {
     uint256 public raisedDAI;
     function setRaisedDAI(uint256 _raisedDAI) external { raisedDAI = _raisedDAI; }
     function totalRaisedDAI() external view returns (uint256) { return raisedDAI; }
+    function totalDaiCollected() external view returns (uint256) { return raisedDAI; }
+    function WOTS_VERIFIER() external pure returns (address) { return 0x13C5E242e0dE4edB17Eba6eB466Fb8Cda6440c92; }
 }
 
 // Combined mock that is both ERC20 and binding curve for etch at OBS address
@@ -41,6 +43,8 @@ contract MockOBSCombined {
     function mint(address to, uint256 amount) external { balances[to] += amount; }
     function setRaisedDAI(uint256 v) external { raisedDAI = v; }
     function totalRaisedDAI() external view returns (uint256) { return raisedDAI; }
+    function totalDaiCollected() external view returns (uint256) { return raisedDAI; }
+    function WOTS_VERIFIER() external pure returns (address) { return 0x13C5E242e0dE4edB17Eba6eB466Fb8Cda6440c92; }
     function transfer(address recipient, uint256 amount) external returns (bool) {
         require(balances[msg.sender] >= amount, "Insufficient");
         balances[msg.sender] -= amount; balances[recipient] += amount; return true;

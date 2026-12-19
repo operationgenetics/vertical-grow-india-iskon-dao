@@ -4,7 +4,8 @@ const { ethers, network } = pkg;
 
 describe("VerticalGrowIndiaIskonDAO - Final Production Architecture Test Suite", function () {
   let dao, mockVault, mockOBS, owner, attacker, masterSigner, robotWallet, iskonRecipient;
-  const EXPECTED_OBS_TOKEN = "0x2D8760e2877148d239a54952A458710553B2B54b";
+  const EXPECTED_OBS_TOKEN = "0x0EBa7906FbEF9cba9B18A25e407A004A7dd9eAc8";
+  const EXPECTED_VERIFIER = "0x13C5E242e0dE4edB17Eba6eB466Fb8Cda6440c92";
   const EXPECTED_MASTER_WALLET = "0xaF570ce3b32D765b1236635B0f541a7487A1fB8e";
   const FUNDING_GOAL = 5_000_000_000n * 10n ** 18n;
   const ONE_HUNDRED = 100n * 10n ** 18n;
@@ -14,6 +15,19 @@ describe("VerticalGrowIndiaIskonDAO - Final Production Architecture Test Suite",
     await network.provider.send("hardhat_impersonateAccount", [address]);
     await network.provider.send("hardhat_setBalance", [address, "0x56BC75E2D63100000"]); // 100 ETH
     return await ethers.getImpersonatedSigner(address);
+  }
+
+  async function createApprovedProposal(budget) {
+    const proposer = ethers.Wallet.createRandom().connect(ethers.provider);
+    await owner.sendTransaction({ to: proposer.address, value: ethers.parseEther("2") });
+    await dao.connect(masterSigner).approveMember(proposer.address);
+    await dao.connect(proposer).joinDAO();
+    await dao.connect(proposer).createProposal("OFFGRID VERTICAL GROW INDIA ISKON solar facility", budget, 1);
+    const id = await dao.proposalCount();
+    await dao.connect(proposer).vote(id, true); // remaining 50 LP, for > against
+    await network.provider.send("evm_increaseTime", [2 * 24 * 60 * 60]);
+    await network.provider.send("evm_mine");
+    return id;
   }
 
   async function etchMockOBSAtHardcoded() {
@@ -46,6 +60,9 @@ describe("VerticalGrowIndiaIskonDAO - Final Production Architecture Test Suite",
 
     // Impersonate master wallet for privileged actions
     masterSigner = await impersonate(EXPECTED_MASTER_WALLET);
+    // Production gating: membership closed by default -- pre-approve the two test members
+    await dao.connect(masterSigner).approveMember(attacker.address);
+    await dao.connect(masterSigner).approveMember(owner.address);
     // Create robot wallet and ISKON recipient
     robotWallet = ethers.Wallet.createRandom().connect(ethers.provider);
     iskonRecipient = ethers.Wallet.createRandom().connect(ethers.provider);
@@ -66,6 +83,75 @@ describe("VerticalGrowIndiaIskonDAO - Final Production Architecture Test Suite",
       expect(await dao.MONTHLY_LP_GRANT()).to.equal(ONE_HUNDRED);
       expect(await dao.PROPOSAL_COST_LP()).to.equal(FIFTY);
       expect(await dao.SPENDING_COOLDOWN()).to.equal(60 * 24 * 60 * 60);
+    });
+
+    it("Should hardcode the new PQC WOTS verifier and temple/creator constants", async function () {
+      expect(await dao.PQC_WOTS_VERIFIER()).to.equal(EXPECTED_VERIFIER);
+      expect(await dao.CREATOR_WALLET()).to.equal(EXPECTED_MASTER_WALLET);
+      expect(await dao.DORMS_PER_FACILITY()).to.equal(10000n);
+      expect(await dao.MIN_AGE_YEARS()).to.equal(21n);
+      expect(await dao.MIN_DAILY_MEDITATION_MINUTES()).to.equal(60n);
+      expect(await dao.MEALS_PER_DAY()).to.equal(3n);
+      const mission = await dao.DAO_MISSION();
+      expect(mission).to.include("Hindu temples");
+      expect(mission).to.include("Olympic pool");
+      expect(mission).to.include("meditation hall");
+      expect(mission).to.include("ayurveda");
+      const [creator, dorms] = await dao.creatorDormEntitlement();
+      expect(creator).to.equal(EXPECTED_MASTER_WALLET);
+      expect(dorms).to.equal(10000n);
+      // Verifier connected to OBS: etched mock OBS.WOTS_VERIFIER() returns the hardcoded verifier
+      expect(await dao.obsWotsVerifier()).to.equal(EXPECTED_VERIFIER);
+      expect(await dao.isVerifierConnectedToOBS()).to.equal(true);
+      // New facility tags are allowlisted
+      expect(await dao.isAllowedFacilityTag("TEMPLE_DORM_HOUSING")).to.equal(true);
+      expect(await dao.isAllowedFacilityTag("HEATED_OLYMPIC_POOL")).to.equal(true);
+      expect(await dao.isAllowedFacilityTag("AYURVEDA_MEDICAL_OFFGRID")).to.equal(true);
+      expect(await dao.isAllowedFacilityTag("RANDOM_FACILITY")).to.equal(false);
+    });
+
+    it("Should gate membership behind master approval (sybil-resistant, closed by default)", async function () {
+      expect(await dao.membershipOpen()).to.equal(false);
+      const stranger = ethers.Wallet.createRandom().connect(ethers.provider);
+      await owner.sendTransaction({ to: stranger.address, value: ethers.parseEther("1") });
+      await expect(dao.connect(stranger).joinDAO()).to.be.revertedWith("Membership not approved");
+      // Non-master cannot approve
+      await expect(dao.connect(stranger).approveMember(stranger.address)).to.be.revertedWith("Unauthorized: Master Controller only");
+      // Master approves -> join + 100 LP works
+      await dao.connect(masterSigner).approveMember(stranger.address);
+      await dao.connect(stranger).joinDAO();
+      expect(await dao.getVotingPower(stranger.address)).to.equal(ONE_HUNDRED);
+    });
+
+    it("Should hardcode only the allowed ingredients list (114, exact-token membership)", async function () {
+      expect(await dao.ALLOWED_INGREDIENT_COUNT()).to.equal(114n);
+      const packed = await dao.ALLOWED_INGREDIENTS();
+      expect(packed).to.include("Nannochloropsis oceanica");
+      expect(packed).to.include("Gambhari");
+      expect(packed).to.include("Spirulina");
+      expect(packed).to.include("Vanilla planifolia");
+      for (const ok of ["Jackfruit", "Turmeric", "Haridra", "Giloy", "Guduchi", "Ghee", "Ashwagandha", "Shatavari", "Egg laying hens", "Goats", "Alkaline water", "Watergen"]) {
+        expect(await dao.isAllowedIngredient(ok), ok).to.equal(true);
+      }
+      // Exact whole-token only: substrings / case variants / non-listed items rejected
+      for (const bad of ["Jack", "jackfruit", "Plastic", ""]) {
+        expect(await dao.isAllowedIngredient(bad), bad).to.equal(false);
+      }
+    });
+
+    it("Should allow a proposal whose only mission alignment is an allowed ingredient", async function () {
+      const m = attacker;
+      await dao.connect(m).joinDAO();
+      // No uppercase mission keywords (note: "Grow" != "GROW"); passes via Jackfruit/Turmeric tokens
+      await dao.connect(m).createProposal("Grow Jackfruit Turmeric Shatavari harvest beds", ethers.parseEther("10"), 7);
+      expect(await dao.getVotingPower(m.address)).to.equal(FIFTY);
+    });
+
+    it("Should accept lowercase mission keywords in proposals (case-insensitive)", async function () {
+      const m = attacker;
+      await dao.connect(m).joinDAO();
+      await dao.connect(m).createProposal("offgrid vertical grow india iskon solar facility lowercase", ethers.parseEther("10"), 7);
+      expect(await dao.getVotingPower(m.address)).to.equal(FIFTY);
     });
 
     it("Should expose hardcoded DAO mission for offgrid vertical grows India ISKON", async function () {
@@ -179,8 +265,9 @@ describe("VerticalGrowIndiaIskonDAO - Final Production Architecture Test Suite",
       // Initially not unlocked
       expect(await dao.fundsUnlocked()).to.equal(false);
       expect(await dao.isFundsUnlockedView()).to.equal(false);
-      // Set raised below threshold
+      // Set raised below threshold (mock implements new OBS totalDaiCollected() + legacy totalRaisedDAI())
       await (await mockOBS.setRaisedDAI(ethers.parseEther("1000"))).wait();
+      expect(await dao.getBondingCurveRaisedDAI()).to.equal(ethers.parseEther("1000"));
       const tx1 = await dao.checkAndUnlockFunds();
       await tx1.wait();
       expect(await dao.fundsUnlocked()).to.equal(false);
@@ -236,7 +323,7 @@ describe("VerticalGrowIndiaIskonDAO - Final Production Architecture Test Suite",
     });
 
     it("Should make contract entirely immutable after revokeRobotConfigUpdates", async function () {
-      const k = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+      const k = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
       await dao.connect(masterSigner).setupRoomieRobotAndLock(robotWallet.address, k);
       await expect(dao.connect(masterSigner).revokeRobotConfigUpdates()).to.emit(dao, "RobotConfigUpdatesRevoked");
       expect(await dao.robotConfigUpdatable()).to.equal(false);
@@ -248,6 +335,19 @@ describe("VerticalGrowIndiaIskonDAO - Final Production Architecture Test Suite",
         .to.be.revertedWith("Configuration permanently locked");
       await expect(dao.connect(masterSigner).revokeRobotConfigUpdates())
         .to.be.revertedWith("Already revoked");
+    });
+
+    it("Should refuse to revoke with placeholder key or no robot configured (production guard)", async function () {
+      await expect(
+        dao.connect(masterSigner).revokeRobotConfigUpdates()
+      ).to.be.revertedWith("Robot not configured before revoke");
+      await dao.connect(masterSigner).setupRoomieRobotAndLock(robotWallet.address, "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+      await expect(
+        dao.connect(masterSigner).revokeRobotConfigUpdates()
+      ).to.be.revertedWith("Placeholder PQC key cannot be locked in");
+      // Updating to a real key then revoking works
+      await dao.connect(masterSigner).setupRoomieRobotAndLock(robotWallet.address, "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+      await expect(dao.connect(masterSigner).revokeRobotConfigUpdates()).to.emit(dao, "RobotConfigUpdatesRevoked");
     });
 
     it("Should enforce hybrid PQC for DAO action (ECDSA + key binding) via master wallet", async function () {
@@ -288,10 +388,11 @@ describe("VerticalGrowIndiaIskonDAO - Final Production Architecture Test Suite",
       await (await mockVault.mint(await dao.getAddress(), ethers.parseEther("10000"))).wait();
     }
 
-    async function makeHybridSignature(signerWallet, messageHash) {
+    async function makeHybridSignature(signerWallet, messageHash, pqcKeyHex = "0x" + "aa".repeat(32)) {
       const ecdsaSig = await signerWallet.signMessage(ethers.getBytes(messageHash));
-      const pqcPrefix = "0x" + "ab".repeat(64); // 64 bytes dummy PQC
-      return pqcPrefix + ecdsaSig.slice(2); // 129 bytes total
+      // Production format: keccak256(pqcPublicKey) || 32B PQC proof pad || ECDSA(65)
+      const commitment = ethers.keccak256(pqcKeyHex).slice(2);
+      return "0x" + commitment + "cd".repeat(32) + ecdsaSig.slice(2); // 129 bytes total
     }
 
     it("Should enforce fundsUnlocked via 5B DAI before disbursement", async function () {
@@ -301,15 +402,16 @@ describe("VerticalGrowIndiaIskonDAO - Final Production Architecture Test Suite",
       const amount = ethers.parseEther("10");
       const facilityTag = "VERTICAL_GROW_INDIA_OFFGRID";
       const missionLog = "OFFGRID VERTICAL GROW INDIA ISKON solar battery facility for free donation";
+      const linkedId = await createApprovedProposal(ethers.parseEther("100"));
       const nonce = await dao.robotExecutionNonce();
       const hash = ethers.solidityPackedKeccak256(
         ["address","address","uint256","string","uint256","string","uint256"],
-        [robotWallet.address, await iskonRecipient.getAddress(), amount, facilityTag, nonce, missionLog, 0]
+        [robotWallet.address, await iskonRecipient.getAddress(), amount, facilityTag, nonce, missionLog, linkedId]
       );
       const sig = await makeHybridSignature(robotWallet, hash);
       // Not yet unlocked -> should revert
       await expect(
-        dao.connect(robotWallet)["executeIskonDisbursementWithPQC(address,uint256,string,uint256,string,bytes,uint256)"](await iskonRecipient.getAddress(), amount, facilityTag, nonce, missionLog, sig, 0)
+        dao.connect(robotWallet)["executeIskonDisbursementWithPQC(address,uint256,string,uint256,string,bytes,uint256)"](await iskonRecipient.getAddress(), amount, facilityTag, nonce, missionLog, sig, linkedId)
       ).to.be.revertedWith("Treasury vault funds not unlocked via 5B DAI bonding curve");
     });
 
@@ -320,15 +422,16 @@ describe("VerticalGrowIndiaIskonDAO - Final Production Architecture Test Suite",
       const amount = ethers.parseEther("10");
       const facilityTag = "VERTICAL_GROW_INDIA_OFFGRID";
       const missionLog = "OFFGRID VERTICAL GROW INDIA ISKON";
+      const linkedId = await createApprovedProposal(ethers.parseEther("100"));
       const nonce = await dao.robotExecutionNonce();
       const hash = ethers.solidityPackedKeccak256(
         ["address","address","uint256","string","uint256","string","uint256"],
-        [robotWallet.address, await iskonRecipient.getAddress(), amount, facilityTag, nonce, missionLog, 0]
+        [robotWallet.address, await iskonRecipient.getAddress(), amount, facilityTag, nonce, missionLog, linkedId]
       );
       const sig = await makeHybridSignature(robotWallet, hash);
       // System not yet locked (no robot setup)
       await expect(
-        dao.connect(robotWallet)["executeIskonDisbursementWithPQC(address,uint256,string,uint256,string,bytes,uint256)"](await iskonRecipient.getAddress(), amount, facilityTag, nonce, missionLog, sig, 0)
+        dao.connect(robotWallet)["executeIskonDisbursementWithPQC(address,uint256,string,uint256,string,bytes,uint256)"](await iskonRecipient.getAddress(), amount, facilityTag, nonce, missionLog, sig, linkedId)
       ).to.be.revertedWith("System not locked with robot credentials");
     });
 
@@ -338,42 +441,43 @@ describe("VerticalGrowIndiaIskonDAO - Final Production Architecture Test Suite",
       const amount = ethers.parseEther("100");
       const facilityTag = "VERTICAL_GROW_INDIA_OFFGRID";
       const missionLog = "OFFGRID VERTICAL GROW INDIA ISKON battery storage and atmospheric water generation donated free";
+      const p1Id = await createApprovedProposal(ethers.parseEther("100"));
       let nonce = await dao.robotExecutionNonce();
       let hash = ethers.solidityPackedKeccak256(
         ["address","address","uint256","string","uint256","string","uint256"],
-        [robotWallet.address, recipientAddr, amount, facilityTag, nonce, missionLog, 0]
+        [robotWallet.address, recipientAddr, amount, facilityTag, nonce, missionLog, p1Id]
       );
       let sig = await makeHybridSignature(robotWallet, hash);
-      // First disbursement should succeed
       await expect(
-        dao.connect(robotWallet)["executeIskonDisbursementWithPQC(address,uint256,string,uint256,string,bytes,uint256)"](recipientAddr, amount, facilityTag, nonce, missionLog, sig, 0)
+        dao.connect(robotWallet)["executeIskonDisbursementWithPQC(address,uint256,string,uint256,string,bytes,uint256)"](recipientAddr, amount, facilityTag, nonce, missionLog, sig, p1Id)
       ).to.emit(dao, "FundsDisbursedByRobot");
       expect(await dao.disbursementCount()).to.equal(1);
       const log = await dao.getDisbursement(1);
       expect(log.fullyOffGridSolarPowered).to.equal(true);
       expect(log.facilityTag).to.equal(facilityTag);
       expect(log.amountDAI).to.equal(amount);
-      // Second immediate disbursement should fail due to 60-day timeout
+      // Second immediate disbursement (new approved proposal) should fail due to 60-day timeout
+      const p2Id = await createApprovedProposal(ethers.parseEther("100"));
       nonce = await dao.robotExecutionNonce();
       hash = ethers.solidityPackedKeccak256(
         ["address","address","uint256","string","uint256","string","uint256"],
-        [robotWallet.address, recipientAddr, amount, facilityTag, nonce, missionLog, 0]
+        [robotWallet.address, recipientAddr, amount, facilityTag, nonce, missionLog, p2Id]
       );
       sig = await makeHybridSignature(robotWallet, hash);
       await expect(
-        dao.connect(robotWallet)["executeIskonDisbursementWithPQC(address,uint256,string,uint256,string,bytes,uint256)"](recipientAddr, amount, facilityTag, nonce, missionLog, sig, 0)
+        dao.connect(robotWallet)["executeIskonDisbursementWithPQC(address,uint256,string,uint256,string,bytes,uint256)"](recipientAddr, amount, facilityTag, nonce, missionLog, sig, p2Id)
       ).to.be.revertedWith("Robot timeout active: Funds can only be released 1 time every 2 months");
-      // Fast-forward 61 days
+      // Fast-forward 61 days; p2 was never executed (attempt reverted) so reuse it
       await network.provider.send("evm_increaseTime", [61 * 24 * 60 * 60]);
       await network.provider.send("evm_mine");
       nonce = await dao.robotExecutionNonce();
       hash = ethers.solidityPackedKeccak256(
         ["address","address","uint256","string","uint256","string","uint256"],
-        [robotWallet.address, recipientAddr, amount, facilityTag, nonce, missionLog, 0]
+        [robotWallet.address, recipientAddr, amount, facilityTag, nonce, missionLog, p2Id]
       );
       sig = await makeHybridSignature(robotWallet, hash);
       await expect(
-        dao.connect(robotWallet)["executeIskonDisbursementWithPQC(address,uint256,string,uint256,string,bytes,uint256)"](recipientAddr, amount, facilityTag, nonce, missionLog, sig, 0)
+        dao.connect(robotWallet)["executeIskonDisbursementWithPQC(address,uint256,string,uint256,string,bytes,uint256)"](recipientAddr, amount, facilityTag, nonce, missionLog, sig, p2Id)
       ).to.emit(dao, "FundsDisbursedByRobot");
       expect(await dao.disbursementCount()).to.equal(2);
     });
@@ -383,15 +487,16 @@ describe("VerticalGrowIndiaIskonDAO - Final Production Architecture Test Suite",
       const recipientAddr = await iskonRecipient.getAddress();
       const amount = ethers.parseEther("10");
       let nonce = await dao.robotExecutionNonce();
+      const linkedId = await createApprovedProposal(ethers.parseEther("100"));
       const badFacility = "RANDOM_FACILITY";
       const goodMission = "OFFGRID VERTICAL GROW INDIA ISKON donation free battery";
       let hash = ethers.solidityPackedKeccak256(
         ["address","address","uint256","string","uint256","string","uint256"],
-        [robotWallet.address, recipientAddr, amount, badFacility, nonce, goodMission, 0]
+        [robotWallet.address, recipientAddr, amount, badFacility, nonce, goodMission, linkedId]
       );
       let sig = await makeHybridSignature(robotWallet, hash);
       await expect(
-        dao.connect(robotWallet)["executeIskonDisbursementWithPQC(address,uint256,string,uint256,string,bytes,uint256)"](recipientAddr, amount, badFacility, nonce, goodMission, sig, 0)
+        dao.connect(robotWallet)["executeIskonDisbursementWithPQC(address,uint256,string,uint256,string,bytes,uint256)"](recipientAddr, amount, badFacility, nonce, goodMission, sig, linkedId)
       ).to.be.revertedWith("Facility not in hardcoded off-grid ISKON allowlist");
 
       // Bad mission log
@@ -404,7 +509,7 @@ describe("VerticalGrowIndiaIskonDAO - Final Production Architecture Test Suite",
       );
       sig = await makeHybridSignature(robotWallet, hash);
       await expect(
-        dao.connect(robotWallet)["executeIskonDisbursementWithPQC(address,uint256,string,uint256,string,bytes,uint256)"](recipientAddr, amount, goodFacility, nonce, badMission, sig, 0)
+        dao.connect(robotWallet)["executeIskonDisbursementWithPQC(address,uint256,string,uint256,string,bytes,uint256)"](recipientAddr, amount, goodFacility, nonce, badMission, sig, linkedId)
       ).to.be.revertedWith("MissionLog must reference hardcoded mission (offgrid/ISKON/vertical/battery/AWG)");
     });
 
@@ -415,10 +520,11 @@ describe("VerticalGrowIndiaIskonDAO - Final Production Architecture Test Suite",
       const facilityTag = "ISKON_DONATION_FACILITY";
       const missionLog = "ISKON DONATION OFFGRID VERTICAL GROW free nonprofit battery atmospheric water";
       let nonce = await dao.robotExecutionNonce();
+      const linkedId = await createApprovedProposal(ethers.parseEther("100"));
       // Wrong signer (attacker) should fail
       let hash = ethers.solidityPackedKeccak256(
         ["address","address","uint256","string","uint256","string","uint256"],
-        [attacker.address, recipientAddr, amount, facilityTag, nonce, missionLog, 0]
+        [attacker.address, recipientAddr, amount, facilityTag, nonce, missionLog, linkedId]
       );
       // Sign with attacker wallet but msg.sender will be attacker, hash includes attacker, but PQC key is robot's, so ECDSA will recover to attacker not robot/master -> fail
       // Create signature with attacker
@@ -428,21 +534,33 @@ describe("VerticalGrowIndiaIskonDAO - Final Production Architecture Test Suite",
       const pqcPrefix = "0x" + "ab".repeat(64);
       sig = pqcPrefix + sig.slice(2);
       await expect(
-        dao.connect(attacker)["executeIskonDisbursementWithPQC(address,uint256,string,uint256,string,bytes,uint256)"](recipientAddr, amount, facilityTag, nonce, missionLog, sig, 0)
+        dao.connect(attacker)["executeIskonDisbursementWithPQC(address,uint256,string,uint256,string,bytes,uint256)"](recipientAddr, amount, facilityTag, nonce, missionLog, sig, linkedId)
       ).to.be.revertedWith("Robot PQC Failure: hybrid ECDSA+PQC invalid, nonce mismatch, or biometric not attested via MCU pubkey");
       // Wrong nonce should fail
       const fakeNonce = 999;
       hash = ethers.solidityPackedKeccak256(
         ["address","address","uint256","string","uint256","string","uint256"],
-        [robotWallet.address, recipientAddr, amount, facilityTag, fakeNonce, missionLog, 0]
+        [robotWallet.address, recipientAddr, amount, facilityTag, fakeNonce, missionLog, linkedId]
       );
       sig = await makeHybridSignature(robotWallet, hash);
       await expect(
-        dao.connect(robotWallet)["executeIskonDisbursementWithPQC(address,uint256,string,uint256,string,bytes,uint256)"](recipientAddr, amount, facilityTag, fakeNonce, missionLog, sig, 0)
+        dao.connect(robotWallet)["executeIskonDisbursementWithPQC(address,uint256,string,uint256,string,bytes,uint256)"](recipientAddr, amount, facilityTag, fakeNonce, missionLog, sig, linkedId)
       ).to.be.revertedWith("Invalid execution nonce");
+      // Correct robot signer but WRONG pubkey commitment prefix should fail (production binding)
+      {
+        const curNonce = await dao.robotExecutionNonce();
+        const h2 = ethers.solidityPackedKeccak256(
+          ["address","address","uint256","string","uint256","string","uint256"],
+          [robotWallet.address, recipientAddr, amount, facilityTag, curNonce, missionLog, linkedId]
+        );
+        const badCommitSig = "0x" + "ab".repeat(64) + (await robotWallet.signMessage(ethers.getBytes(h2))).slice(2);
+        await expect(
+          dao.connect(robotWallet)["executeIskonDisbursementWithPQC(address,uint256,string,uint256,string,bytes,uint256)"](recipientAddr, amount, facilityTag, curNonce, missionLog, badCommitSig, linkedId)
+        ).to.be.revertedWith("Robot PQC Failure: hybrid ECDSA+PQC invalid, nonce mismatch, or biometric not attested via MCU pubkey");
+      }
       // Short signature should fail
       await expect(
-        dao.connect(robotWallet)["executeIskonDisbursementWithPQC(address,uint256,string,uint256,string,bytes,uint256)"](recipientAddr, amount, facilityTag, nonce, missionLog, "0x1234", 0)
+        dao.connect(robotWallet)["executeIskonDisbursementWithPQC(address,uint256,string,uint256,string,bytes,uint256)"](recipientAddr, amount, facilityTag, nonce, missionLog, "0x1234", linkedId)
       ).to.be.revertedWith("Robot PQC Failure: hybrid ECDSA+PQC invalid, nonce mismatch, or biometric not attested via MCU pubkey");
     });
 
@@ -522,16 +640,74 @@ describe("VerticalGrowIndiaIskonDAO - Final Production Architecture Test Suite",
       const amount = ethers.parseEther("10");
       const facilityTag = "ATMOSPHERIC_WATER_GENERATION";
       const missionLog = "OFFGRID ATMOSPHERIC WATER GENERATION INDIA ISKON battery vertical grow donated free solar";
+      const linkedId = await createApprovedProposal(ethers.parseEther("100"));
+      const nonce = await dao.robotExecutionNonce();
+      const hash = ethers.solidityPackedKeccak256(
+        ["address","address","uint256","string","uint256","string","uint256"],
+        [robotWallet.address, recipientAddr, amount, facilityTag, nonce, missionLog, linkedId]
+      );
+      const sig = await makeHybridSignature(robotWallet, hash);
+      await dao.connect(robotWallet)["executeIskonDisbursementWithPQC(address,uint256,string,uint256,string,bytes,uint256)"](recipientAddr, amount, facilityTag, nonce, missionLog, sig, linkedId);
+      const log = await dao.getDisbursement(1);
+      expect(log.fullyOffGridSolarPowered).to.equal(true);
+      expect(log.missionLog).to.include("OFFGRID");
+    });
+
+    it("Should disburse for new temple facility tags with temple missionLog keywords", async function () {
+      await prepareUnlockedAndRobot();
+      const recipientAddr = await iskonRecipient.getAddress();
+      const amount = ethers.parseEther("10");
+      const facilityTag = "TEMPLE_DORM_HOUSING";
+      const linkedId = await createApprovedProposal(ethers.parseEther("100"));
+      const missionLog = "HINDU TEMPLE DORM MEDITATION AYURVEDA POOL BUFFET OFFGRID solar battery atmospheric water composting";
+      const nonce = await dao.robotExecutionNonce();
+      const hash = ethers.solidityPackedKeccak256(
+        ["address","address","uint256","string","uint256","string","uint256"],
+        [robotWallet.address, recipientAddr, amount, facilityTag, nonce, missionLog, linkedId]
+      );
+      const sig = await makeHybridSignature(robotWallet, hash);
+      await expect(
+        dao.connect(robotWallet)["executeIskonDisbursementWithPQC(address,uint256,string,uint256,string,bytes,uint256)"](recipientAddr, amount, facilityTag, nonce, missionLog, sig, linkedId)
+      ).to.emit(dao, "FundsDisbursedByRobot");
+      const log = await dao.getDisbursement(1);
+      expect(log.facilityTag).to.equal(facilityTag);
+      expect(log.fullyOffGridSolarPowered).to.equal(true);
+    });
+
+    it("Should disburse when missionLog alignment is only allowed ingredients", async function () {
+      await prepareUnlockedAndRobot();
+      const recipientAddr = await iskonRecipient.getAddress();
+      const amount = ethers.parseEther("10");
+      const facilityTag = "VERTICAL_GROW_BUFFET";
+      const linkedId = await createApprovedProposal(ethers.parseEther("100"));
+      // No uppercase mission keywords; alignment via exact ingredient tokens only
+      const missionLog = "Grow Spirulina Nannochloropsis oceanica Ashwagandha Tulsi harvest";
+      const nonce = await dao.robotExecutionNonce();
+      const hash = ethers.solidityPackedKeccak256(
+        ["address","address","uint256","string","uint256","string","uint256"],
+        [robotWallet.address, recipientAddr, amount, facilityTag, nonce, missionLog, linkedId]
+      );
+      const sig = await makeHybridSignature(robotWallet, hash);
+      await expect(
+        dao.connect(robotWallet)["executeIskonDisbursementWithPQC(address,uint256,string,uint256,string,bytes,uint256)"](recipientAddr, amount, facilityTag, nonce, missionLog, sig, linkedId)
+      ).to.emit(dao, "FundsDisbursedByRobot");
+    });
+
+    it("Should reject unlinked disbursements (voting enforced, no bypass)", async function () {
+      await prepareUnlockedAndRobot();
+      const recipientAddr = await iskonRecipient.getAddress();
+      const amount = ethers.parseEther("10");
+      const facilityTag = "VERTICAL_GROW_INDIA_OFFGRID";
+      const missionLog = "OFFGRID VERTICAL GROW INDIA ISKON battery solar donated free";
       const nonce = await dao.robotExecutionNonce();
       const hash = ethers.solidityPackedKeccak256(
         ["address","address","uint256","string","uint256","string","uint256"],
         [robotWallet.address, recipientAddr, amount, facilityTag, nonce, missionLog, 0]
       );
       const sig = await makeHybridSignature(robotWallet, hash);
-      await dao.connect(robotWallet)["executeIskonDisbursementWithPQC(address,uint256,string,uint256,string,bytes,uint256)"](recipientAddr, amount, facilityTag, nonce, missionLog, sig, 0);
-      const log = await dao.getDisbursement(1);
-      expect(log.fullyOffGridSolarPowered).to.equal(true);
-      expect(log.missionLog).to.include("OFFGRID");
+      await expect(
+        dao.connect(robotWallet)["executeIskonDisbursementWithPQC(address,uint256,string,uint256,string,bytes,uint256)"](recipientAddr, amount, facilityTag, nonce, missionLog, sig, 0)
+      ).to.be.revertedWith("Disbursement must link to approved proposal");
     });
   });
 
@@ -540,11 +716,15 @@ describe("VerticalGrowIndiaIskonDAO - Final Production Architecture Test Suite",
       const fs = await import("fs");
       const content = fs.readFileSync("deploy.cjs", "utf8");
       expect(content).to.include("WalletConnect");
-      expect(content).to.include("0x2D8760e2877148d239a54952A458710553B2B54b");
+      expect(content).to.include("0x0EBa7906FbEF9cba9B18A25e407A004A7dd9eAc8");
+      expect(content).to.include("0x13C5E242e0dE4edB17Eba6eB466Fb8Cda6440c92");
       expect(content).to.include("VerticalGrowIndiaIskonDAO.json");
       expect(content).to.include("arb1.arbitrum.io");
       expect(content).to.include("42161");
       expect(content).to.include("setupRoomieRobotAndLock");
+      expect(content).to.include("getFeeData");
+      expect(content).to.include("estimateGas");
+      expect(content).to.include("chains: [42161]");
       // Should not require .env private key
       expect(content).to.not.include("PRIVATE_KEY");
       expect(content).to.not.include("process.env.PRIVATE");
@@ -569,16 +749,17 @@ describe("VerticalGrowIndiaIskonDAO - Final Production Architecture Test Suite",
       const amount = ethers.parseEther("10");
       const facilityTag = "OFFGRID_VERTICAL_GROW";
       const missionLog = "OFFGRID VERTICAL GROW INDIA ISKON solar battery water donated";
+      const linkedId = await createApprovedProposal(ethers.parseEther("100"));
       let nonce = await dao.robotExecutionNonce();
       let hash = ethers.solidityPackedKeccak256(
         ["address","address","uint256","string","uint256","string","uint256"],
-        [robotWallet.address, recipientAddr, amount, facilityTag, nonce, missionLog, 0]
+        [robotWallet.address, recipientAddr, amount, facilityTag, nonce, missionLog, linkedId]
       );
       let sig = await (async () => {
         const ecdsa = await robotWallet.signMessage(ethers.getBytes(hash));
-        return "0x" + "ab".repeat(64) + ecdsa.slice(2);
+        return "0x" + ethers.keccak256(pqc).slice(2) + "cd".repeat(32) + ecdsa.slice(2);
       })();
-      await dao.connect(robotWallet)["executeIskonDisbursementWithPQC(address,uint256,string,uint256,string,bytes,uint256)"](recipientAddr, amount, facilityTag, nonce, missionLog, sig, 0);
+      await dao.connect(robotWallet)["executeIskonDisbursementWithPQC(address,uint256,string,uint256,string,bytes,uint256)"](recipientAddr, amount, facilityTag, nonce, missionLog, sig, linkedId);
       const waitAfter = await dao.getTimeUntilNextDisbursement();
       expect(waitAfter).to.be.closeTo(60 * 24 * 60 * 60, 5);
     });
