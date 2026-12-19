@@ -1,1 +1,10 @@
 node_modules
+artifacts
+cache
+broadcast
+out
+forge-cache
+secrets
+deploy-session.png
+deploy-session.txt
+qr-code.png

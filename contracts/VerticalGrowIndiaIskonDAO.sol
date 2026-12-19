@@ -1,31 +1,35 @@
 // SPDX-License-Identifier: AGPL-3.0
 pragma solidity ^0.8.24;
 
+import "./libraries/Wots.sol";
+
 /**
  * @title VerticalGrowIndiaIskonDAO
  * @notice Off-grid, fully autonomous DAO for Vertical Grow India – 100% nonprofit donation to ISKCON.
  * @dev Hardcoded mission: off-grid vertical grows, battery storage, atmospheric water generation in India,
  *      donated free to ISKCON. All funds locked until OBS bonding curve hits 5B DAI. Robot-enforced.
  *
- * Security model (Hybrid PQC on Arbitrum One, native on-chain):
- *  - Classical: ECDSA secp256k1 via ecrecover (Arbitrum precompile), bound to authorized signer (master wallet / robot)
- *  - Post-Quantum: PQC public key hash binding (keccak256 of Dilithium/Falcon/SPHINCS+ pubkey), signature length
- *    and key presence enforced on-chain. Biometric templates NEVER on-chain – only PQC public key of
- *    Roomie humanoid robot's hybrid PQC MCU is stored on-chain via roomiePqcPublicKey.
- *    The MCU is hard-locked on the robot, biometric stored only on MCU, verification via public key.
- *  - Future hardware: setupRoomieRobotAndLock() can be called immediately after deploy with placeholder,
- *    updated once real Roomie MCU hardware arrives, then revokeRobotConfigUpdates() makes contract
- *    entirely immutable (relay + direct hardware updates permanently disabled).
+ * Security model (Arbitrum One, native on-chain) — HYBRID, both halves required:
+ *  1. Post-quantum: a self-contained WOTS (w=16, len=67) signature over the nonce-bound message hash,
+ *     verified on-chain by {Wots}. The 2144-byte public key is never stored whole; only its keccak256
+ *     commitment is stored on-chain. A key rotation invalidates old signatures automatically.
+ *  2. Classical: a secp256k1 ECDSA signature (last 65 bytes) recovering to the configured robot/master
+ *     address. Front-running is prevented because msg.sender and the nonce are inside the signed hash.
  *
- * Vault: contract can receive/hold OBS token (0x0EBa7906FbEF9cba9B18A25e407A004A7dd9eAc8) as ERC20 vault.
- *        Funds only disbursal-able by robot PQC after bonding curve unlock + 60-day mathematical timeout.
- *        1 disbursement every 2 months maximum to prevent instant price crash and to time-project completion.
- *        Bonding-curve unlock reads the deployed OBS token's totalDaiCollected() (current OBS at
- *        0x0EBa...9eAc8), falling back to totalRaisedDAI() on legacy OBS/mocks.
- *        PQC WOTS verifier (0x13C5E242e0dE4edB17Eba6eB466Fb8Cda6440c92) is hardcoded and cross-checked
- *        against OBS.WOTS_VERIFIER() on-chain.
+ *  No biometric data is ever placed on-chain — only the WOTS public-key commitment. Biometrics remain
+ *  hard-locked on the Roomie MCU; the MCU signs with the WOTS secret key it holds.
+ *
+ * Governance/key safety:
+ *  - The master controller may be a multisig Safe (injected at construction), and supports a delayed
+ *    two-step transfer (queue -> accept) so a lost/compromised key can be rotated.
+ *  - `revokeRobotConfigUpdates()` is subject to a 7-day delay after the last config change, giving a
+ *    window to react to a compromised key before the contract becomes fully immutable.
+ *  - `disbursementsPaused` allows the master to halt spending in an emergency while updates are open.
+ *
+ * Vault: contract holds the OBS ERC20 (0x0EBa...9eAc8). Funds can only leave via a robot-driven,
+ *        proposal-linked disbursement after the 5B DAI bonding-curve unlock and a 60-day cooldown
+ *        (max one disbursement every two months). ETH is not accepted; accidental ETH can be swept.
  */
-
 interface IBindingCurveToken {
     function totalDaiCollected() external view returns (uint256);
     function totalRaisedDAI() external view returns (uint256);
@@ -86,16 +90,26 @@ contract VerticalGrowIndiaIskonDAO {
     uint256 public constant FUNDING_GOAL_DAI = 5_000_000_000 * 10**18; // 5 billion DAI bonding curve unlock
     uint256 public constant MONTHLY_LP_GRANT = 100 * 10**18;
     uint256 public constant PROPOSAL_COST_LP = 50 * 10**18;
-    uint256 public constant SPENDING_COOLDOWN = 60 days; // mathematically times out: 1x every 2 months, protects price & ensures phased completion
+    uint256 public constant SPENDING_COOLDOWN = 60 days; // 1 disbursement every 2 months
+
+    // ── Operational safety windows ─────────────────────────────────────────────────────────
+    uint256 public constant REVOKE_DELAY = 7 days;      // wait after last key/robot change before irreversible lock
+    uint256 public constant MASTER_TRANSFER_DELAY = 2 days;
+    uint256 public constant WOTS_PK_LEN = 2144;          // Wots.LEN (67) * 32
+    // WOTS signature (2144) || current WOTS public key (2144) || NEXT WOTS public key (2144) || ECDSA (65).
+    // Publishing the next key in every signed payload rotates the on-chain key commitment after each
+    // action, so every WOTS key is used exactly once (required for hash-based signature security).
+    uint256 public constant HYBRID_PAYLOAD_LEN = 6497;
 
     uint256 public lastFundReleaseTimestamp;
 
-    // ── Membership and weighted voting (100 LP monthly, expire EOM, 50 to propose, 1:1 vote) ─
+    // ── Membership and weighted voting ─────────────────────────────────────────────────────
     mapping(address => bool) public members;
     address[] public memberList;
-
     mapping(address => mapping(uint256 => uint256)) public monthlyLPBal;
     mapping(address => mapping(uint256 => bool)) public monthlyClaimed;
+    mapping(address => bool) public approvedMembers;
+    bool public membershipOpen = false;
 
     uint256 public proposalCount;
     mapping(uint256 => Proposal) public proposals;
@@ -104,89 +118,128 @@ contract VerticalGrowIndiaIskonDAO {
     // ── Bonding curve vault ───────────────────────────────────────────────────────────────
     bool public fundsUnlocked;
 
-    // ── Hybrid PQC robot/MCU ──────────────────────────────────────────────────────────────
-    address public connectedRoomieRobotAddress;
-    bytes public roomiePqcPublicKey; // only public key on-chain, biometrics hard-locked on MCU, never on-chain
-    bytes public daoPqcPublicKey;    // DAO governance PQC key (future hardware updatable until revoked)
+    // ── Master controller (rotateable; may be a multisig Safe) ──────────────────────────────
+    address public masterController;
+    address public pendingMaster;
+    uint256 public pendingMasterAt;
 
+    // ── Hybrid WOTS + ECDSA robot/MCU ──────────────────────────────────────────────────────
+    address public connectedRoomieRobotAddress;
+    bytes32 public roomiePqcPubkeyHash; // keccak256 of full WOTS public key; biometrics NEVER on-chain
+    bytes32 public daoPqcPubkeyHash;    // DAO governance WOTS public-key commitment
     bool public robotConfigUpdatable = true;
     bool public systemPermanentlyLocked = false;
+    bool public disbursementsPaused = false;
+    uint256 public lastConfigChangeTimestamp;
     uint256 public robotExecutionNonce;
     uint256 public daoGovernanceNonce;
 
-    // ── Disbursement vault logs (off-grid enforced) ───────────────────────────────────────
+    // ── Disbursement vault logs ────────────────────────────────────────────────────────────
     uint256 public disbursementCount;
     mapping(uint256 => DisbursementLog) public disbursements;
     uint256 public totalFundsDisbursedDAI;
 
-    // ── Events ──────────────────────────────────────────────────────────────────────────
+    // ── Events ────────────────────────────────────────────────────────────────────────────
     event MemberJoined(address indexed member, uint256 timestamp);
     event LPTokensIssued(address indexed member, uint256 month, uint256 amount);
+    event MemberApproved(address indexed member);
+    event MembershipOpenSet(bool open);
     event ProposalCreated(uint256 indexed proposalId, address indexed proposer, string description, uint256 budget, uint256 deadline, uint256 costPaid);
     event Voted(uint256 indexed proposalId, address indexed voter, bool support, uint256 weight);
     event FundsUnlocked(uint256 totalRaisedDAI);
-    event RoomieRobotLinkedAndUpdated(address indexed masterWallet, address indexed roomieRobot, bytes pqcPublicKey);
-    event DaoPqcKeyUpdated(address indexed masterWallet, bytes newPqcKey);
-    event RobotConfigUpdatesRevoked(address indexed masterWallet, uint256 timestamp);
-    event SystemFullyImmutable(address indexed masterWallet, uint256 timestamp);
-    event DAOActionExecutedWithPQC(uint256 indexed nonce, string actionDescription);
+    event RoomieRobotLinkedAndUpdated(address indexed by, address indexed roomieRobot, bytes32 pqcPubkeyHash);
+    event DaoPqcKeyUpdated(address indexed by, bytes32 newPqcKeyHash);
+    event RobotConfigUpdatesRevoked(address indexed by, uint256 timestamp);
+    event SystemFullyImmutable(address indexed by, uint256 timestamp);
+    event DAOActionExecutedWithPQC(uint256 indexed nonce, bytes32 actionHash);
     event FundsDisbursedByRobot(address indexed recipient, uint256 amount, string facilityTag, string missionLog, uint256 nonce);
     event VaultDeposited(address indexed depositor, uint256 amount, uint256 newVaultBalance);
+    event MasterTransferQueued(address indexed currentMaster, address indexed pendingMaster, uint256 executableAt);
+    event MasterControlTransferred(address indexed previousMaster, address indexed newMaster);
+    event DisbursementsPausedSet(bool paused, address indexed by);
+    event EthSwept(address indexed to, uint256 amount);
 
     modifier onlyMasterController() {
-        require(msg.sender == MASTER_CONTROLLER_WALLET, "Unauthorized: Master Controller only");
+        require(msg.sender == masterController, "Unauthorized: Master Controller only");
         _;
     }
 
-    constructor(address _obsVaultTokenAddress, bytes memory _initialDaoPqcKey) {
-        // Bonding curve and vault both point to OBS token at hardcoded address in prod;
-        // for testing, allow mock vault address to be injected – otherwise hardcode to OBS_TOKEN_ADDRESS.
+    constructor(address _obsVaultTokenAddress, bytes memory _initialDaoPqcKey, address _masterController) {
         obsToken = IBindingCurveToken(OBS_TOKEN_ADDRESS);
-        if (_obsVaultTokenAddress == address(0)) {
-            obsVaultToken = IERC20(OBS_TOKEN_ADDRESS);
-        } else {
-            obsVaultToken = IERC20(_obsVaultTokenAddress);
-        }
-        // Initial DAO PQC key placeholder – can be updated via master until revoked.
-        // If empty, use sentinel placeholder so contract is deployable with zero config.
-        if (_initialDaoPqcKey.length == 0) {
-            daoPqcPublicKey = hex"0000000000000000000000000000000000000000000000000000000000000001";
-        } else {
-            daoPqcPublicKey = _initialDaoPqcKey;
-        }
+        obsVaultToken = IERC20(_obsVaultTokenAddress == address(0) ? OBS_TOKEN_ADDRESS : _obsVaultTokenAddress);
 
-        // Automatically register master controller as founding member for offgrid bootstrapping
-        members[MASTER_CONTROLLER_WALLET] = true;
-        approvedMembers[MASTER_CONTROLLER_WALLET] = true;
-        memberList.push(MASTER_CONTROLLER_WALLET);
-        _claimMonthlyLP(MASTER_CONTROLLER_WALLET);
+        masterController = _masterController == address(0) ? MASTER_CONTROLLER_WALLET : _masterController;
+        daoPqcPubkeyHash = _initialDaoPqcKey.length == 0
+            ? keccak256(hex"00")
+            : keccak256(_initialDaoPqcKey);
 
-        // Initialize 60-day buffer to allow immediate post-bonding access once conditions met
+        // Register the master as founding member for bootstrapping.
+        members[masterController] = true;
+        approvedMembers[masterController] = true;
+        memberList.push(masterController);
+        _claimMonthlyLP(masterController);
+
+        // Prior 60-day buffer: one disbursement is available immediately after unlock.
         lastFundReleaseTimestamp = block.timestamp > SPENDING_COOLDOWN ? block.timestamp - SPENDING_COOLDOWN : 0;
+        lastConfigChangeTimestamp = block.timestamp;
     }
 
-    // ── Vault capabilities: receive and hold OBS token ─────────────────────────────────────
-    receive() external payable {}
-    fallback() external payable {}
+    // ── ETH safety ────────────────────────────────────────────────────────────────────────
+    receive() external payable {
+        revert("ETH not accepted: use OBS vault token");
+    }
 
+    fallback() external payable {
+        revert("ETH not accepted: use OBS vault token");
+    }
+
+    /// @notice Recover ETH accidentally forced into the contract (e.g. via selfdestruct).
+    function sweepETH(address payable to) external onlyMasterController {
+        require(to != address(0), "Invalid recipient");
+        uint256 amount = address(this).balance;
+        require(amount > 0, "No ETH to sweep");
+        (bool ok, ) = to.call{value: amount}("");
+        require(ok, "ETH sweep failed");
+        emit EthSwept(to, amount);
+    }
+
+    // ── Vault capabilities ────────────────────────────────────────────────────────────────
     function getVaultBalance() external view returns (uint256) {
         return obsVaultToken.balanceOf(address(this));
     }
 
-    /// @notice Helper to pull OBS from approved sender into vault (approve first)
     function depositVaultTokens(uint256 amount) external returns (bool) {
         require(obsVaultToken.transferFrom(msg.sender, address(this), amount), "Vault deposit failed");
         emit VaultDeposited(msg.sender, amount, obsVaultToken.balanceOf(address(this)));
         return true;
     }
 
-    // ── Membership (gated: master-approved members only, sybil-resistant; 501(c)(7) club) ──
-    mapping(address => bool) public approvedMembers;
-    bool public membershipOpen = false;
-    event MemberApproved(address indexed member);
-    event MembershipOpenSet(bool open);
+    // ── Master rotation (two-step, delayed) ────────────────────────────────────────────────
+    function queueMasterTransfer(address newMaster) external onlyMasterController {
+        require(newMaster != address(0), "Invalid master");
+        require(newMaster != masterController, "Already master");
+        pendingMaster = newMaster;
+        pendingMasterAt = block.timestamp;
+        emit MasterTransferQueued(masterController, newMaster, block.timestamp + MASTER_TRANSFER_DELAY);
+    }
 
-    /// @notice Master controller (0xaF57...B8e) vets/admits a member. Approved address then calls joinDAO().
+    function acceptMasterControl() external {
+        require(pendingMaster != address(0), "No pending transfer");
+        require(msg.sender == pendingMaster, "Not pending master");
+        require(block.timestamp >= pendingMasterAt + MASTER_TRANSFER_DELAY, "Master transfer delay active");
+        address previous = masterController;
+        masterController = pendingMaster;
+        pendingMaster = address(0);
+        pendingMasterAt = 0;
+        emit MasterControlTransferred(previous, masterController);
+    }
+
+    function cancelMasterTransfer() external onlyMasterController {
+        pendingMaster = address(0);
+        pendingMasterAt = 0;
+    }
+
+    // ── Membership (gated: master-approved members only; 501(c)(7) club) ───────────────────
     function approveMember(address member) external onlyMasterController {
         require(member != address(0), "Invalid member");
         approvedMembers[member] = true;
@@ -207,6 +260,7 @@ contract VerticalGrowIndiaIskonDAO {
         _claimMonthlyLP(msg.sender);
     }
 
+    /// @dev 30-day accounting buckets (not calendar month ends). Unused LP expires with the bucket.
     function _getCurrentMonth() public view returns (uint256) {
         uint256 secondsPerMonth = 30 days;
         return (block.timestamp / secondsPerMonth) * secondsPerMonth;
@@ -221,31 +275,22 @@ contract VerticalGrowIndiaIskonDAO {
         uint256 currentMonth = _getCurrentMonth();
         require(!monthlyClaimed[member][currentMonth], "Already claimed for this month");
         monthlyClaimed[member][currentMonth] = true;
-        monthlyLPBal[member][currentMonth] = MONTHLY_LP_GRANT; // 100 LP tokens issued monthly
+        monthlyLPBal[member][currentMonth] = MONTHLY_LP_GRANT;
         emit LPTokensIssued(member, currentMonth, MONTHLY_LP_GRANT);
     }
 
-    // Unused monthly LP tokens automatically expire at month-end because weight is checked exclusively against active current month bucket
     function getVotingPower(address account) public view returns (uint256) {
-        uint256 currentMonth = _getCurrentMonth();
-        return monthlyLPBal[account][currentMonth];
+        return monthlyLPBal[account][_getCurrentMonth()];
     }
 
-    function createProposal(
-        string memory description,
-        uint256 requiredBudgetDAI,
-        uint256 durationDays
-    ) external {
+    function createProposal(string memory description, uint256 requiredBudgetDAI, uint256 durationDays) external {
         require(members[msg.sender], "Only members can create proposals");
         require(bytes(description).length > 0, "Empty description");
-        // Enforce that proposal aligns with hardcoded mission (offgrid/ISKON/battery/AWG/vertical)
         require(_proposalAlignsWithMission(description), "Proposal must align with off-grid ISKON mission");
 
         uint256 currentMonth = _getCurrentMonth();
         uint256 currentBalance = monthlyLPBal[msg.sender][currentMonth];
         require(currentBalance >= PROPOSAL_COST_LP, "Insufficient active monthly LP tokens (50 LP required for proposal)");
-
-        // Deduct 50 LP tokens for creating a proposal
         monthlyLPBal[msg.sender][currentMonth] = currentBalance - PROPOSAL_COST_LP;
 
         uint256 proposalId = ++proposalCount;
@@ -256,8 +301,6 @@ contract VerticalGrowIndiaIskonDAO {
         p.requiredBudgetDAI = requiredBudgetDAI;
         p.deadline = block.timestamp + (durationDays * 1 days);
         p.costPaidLP = PROPOSAL_COST_LP;
-        p.executed = false;
-
         emit ProposalCreated(proposalId, msg.sender, description, requiredBudgetDAI, p.deadline, PROPOSAL_COST_LP);
     }
 
@@ -267,27 +310,16 @@ contract VerticalGrowIndiaIskonDAO {
         require(p.id != 0, "Proposal not found");
         require(block.timestamp < p.deadline, "Proposal voting ended");
         require(!hasVotedOnProposal[proposalId][msg.sender], "Already voted on this proposal");
-
         uint256 weight = getVotingPower(msg.sender);
         require(weight > 0, "No active voting weight available");
-
-        uint256 currentMonth = _getCurrentMonth();
-        monthlyLPBal[msg.sender][currentMonth] = 0; // 1:1 LP tokens to votes ratio consumption (entire monthly weight consumed)
-
+        monthlyLPBal[msg.sender][_getCurrentMonth()] = 0; // full remaining weight consumed 1:1
         hasVotedOnProposal[proposalId][msg.sender] = true;
-
-        if (support) {
-            p.forVotes += weight;
-        } else {
-            p.againstVotes += weight;
-        }
-
+        if (support) p.forVotes += weight;
+        else p.againstVotes += weight;
         emit Voted(proposalId, msg.sender, support, weight);
     }
 
     // ── Bonding curve unlock (5B DAI) ─────────────────────────────────────────────────────
-    /// @dev Deployed OBS at 0x0EBa...9eAc8 exposes totalDaiCollected() (verified on-chain);
-    ///      legacy OBS/mocks exposed totalRaisedDAI(). Try the new getter first, then legacy.
     function _bondingCurveRaisedDAI() internal view returns (bool ok, uint256 raised) {
         (bool s1, bytes memory d1) = OBS_TOKEN_ADDRESS.staticcall(abi.encodeWithSelector(IBindingCurveToken.totalDaiCollected.selector));
         if (s1 && d1.length >= 32) return (true, abi.decode(d1, (uint256)));
@@ -305,7 +337,7 @@ contract VerticalGrowIndiaIskonDAO {
         if (fundsUnlocked) return true;
         (bool ok, uint256 raisedDAI) = _bondingCurveRaisedDAI();
         if (!ok) return false;
-        if (raisedDAI >= FUNDING_GOAL_DAI) { // 5 Billion DAI bonding curve milestone
+        if (raisedDAI >= FUNDING_GOAL_DAI) {
             fundsUnlocked = true;
             emit FundsUnlocked(raisedDAI);
             return true;
@@ -323,7 +355,7 @@ contract VerticalGrowIndiaIskonDAO {
         return this.isFundsUnlockedView();
     }
 
-    // ── PQC WOTS verifier connection (hardcoded, cross-checked against OBS) ───────────────
+    /// @dev Informational only: the external WOTS verifier is NOT consulted for fund authorization.
     function obsWotsVerifier() external view returns (address) {
         (bool s, bytes memory d) = OBS_TOKEN_ADDRESS.staticcall(abi.encodeWithSelector(IBindingCurveToken.WOTS_VERIFIER.selector));
         if (!s || d.length < 32) return address(0);
@@ -334,73 +366,61 @@ contract VerticalGrowIndiaIskonDAO {
         return this.obsWotsVerifier() == PQC_WOTS_VERIFIER;
     }
 
-    /// @notice Ask the deployed PqcwotsVerifier (0x13C5...0c92) to check a WOTS proof.
-    /// @dev Uses the verifier's 3-arg entrypoint (selector 0x524575e3: bytes,bytes32,bytes)
-    ///      identified from its on-chain bytecode. Soft-fail view: returns false on any
-    ///      revert/invalid proof. Disbursements remain gated by the hybrid ECDSA+PQC check
-    ///      in executeIskonDisbursementWithPQC; call this from the Roomie MCU to attest.
-    function verifyWithWotsVerifier(bytes calldata proof, bytes32 digest, bytes calldata publicKey) external view returns (bool) {
-        if (proof.length == 0 || publicKey.length == 0 || digest == bytes32(0)) return false;
-        (bool s, bytes memory d) = PQC_WOTS_VERIFIER.staticcall(abi.encodeWithSelector(bytes4(0x524575e3), proof, digest, publicKey));
-        if (!s || d.length < 32) return false;
-        return abi.decode(d, (bool));
-    }
-
     function creatorDormEntitlement() external pure returns (address creator, uint256 dormsPerFacility, string memory rule) {
         return (CREATOR_WALLET, DORMS_PER_FACILITY, CREATOR_DORM_RULE);
     }
 
-    // ── Robot / PQC setup – callable immediately after deploy, updatable until revoked ──────
+    // ── Robot / PQC setup — updatable until the delayed final revoke ───────────────────────
 
-    /// @notice Can be called immediately upon deployment (with placeholders) and updated once robot hardware arrives.
-    /// @dev Controlled by 0xaF570ce3b32D765b1236635B0f541a7487A1fB8e only; overwrites until revoke.
+    /// @notice Link the Roomie robot and its full WOTS public key (2144 bytes). Only its hash is stored.
     function setupRoomieRobotAndLock(address roomieRobotAddress, bytes calldata _pqcPublicKey) external onlyMasterController {
         require(robotConfigUpdatable, "Robot configuration updates permanently locked");
         require(roomieRobotAddress != address(0), "Invalid robot address");
-        require(_pqcPublicKey.length > 0, "Invalid PQC public key");
-        // PQC key must be at least 32 bytes (Dilithium public keys are >1kB; we enforce minimal length for placeholder vs real hardware)
-        require(_pqcPublicKey.length >= 16, "PQC key too short");
+        require(_pqcPublicKey.length == WOTS_PK_LEN, "WOTS public key must be 2144 bytes");
+        bytes32 h = keccak256(_pqcPublicKey);
+        require(h != bytes32(0), "Invalid PQC public key");
 
         connectedRoomieRobotAddress = roomieRobotAddress;
-        roomiePqcPublicKey = _pqcPublicKey;
-        systemPermanentlyLocked = true; // locks disbursement path until real hardware also works (first call with placeholder already locks)
-
-        emit RoomieRobotLinkedAndUpdated(MASTER_CONTROLLER_WALLET, roomieRobotAddress, _pqcPublicKey);
+        roomiePqcPubkeyHash = h;
+        systemPermanentlyLocked = true;
+        lastConfigChangeTimestamp = block.timestamp;
+        emit RoomieRobotLinkedAndUpdated(msg.sender, roomieRobotAddress, h);
     }
 
-    /// @notice Update DAO governance PQC key (future hardware) – same revocable permission as robot key
+    /// @notice Update the DAO governance WOTS key (full 2144-byte key; only hash stored).
     function updateDaoPqcPublicKey(bytes calldata _newPqcKey) external onlyMasterController {
         require(robotConfigUpdatable, "Configuration permanently locked");
-        require(_newPqcKey.length >= 16, "PQC key too short");
-        daoPqcPublicKey = _newPqcKey;
-        emit DaoPqcKeyUpdated(MASTER_CONTROLLER_WALLET, _newPqcKey);
+        require(_newPqcKey.length == WOTS_PK_LEN, "WOTS public key must be 2144 bytes");
+        daoPqcPubkeyHash = keccak256(_newPqcKey);
+        lastConfigChangeTimestamp = block.timestamp;
+        emit DaoPqcKeyUpdated(msg.sender, daoPqcPubkeyHash);
     }
 
-    /// @notice Revokes updating permissions to make the entire contract completely immutable.
-    /// @dev Two-step lock: call setupRoomieRobotAndLock() with real hardware key, then call this.
-    ///      After this, no PQC key or robot address can ever be changed. Contract is fully immutable.
+    /// @notice Emergency pause for robot disbursements (available while config is still updatable).
+    function setDisbursementsPaused(bool paused) external onlyMasterController {
+        require(robotConfigUpdatable, "Configuration permanently locked");
+        disbursementsPaused = paused;
+        emit DisbursementsPausedSet(paused, msg.sender);
+    }
+
+    /// @notice Irreversibly fix robot + PQC keys. Requires a 7-day Cool-down after the last change.
     function revokeRobotConfigUpdates() external onlyMasterController {
         require(robotConfigUpdatable, "Already revoked");
-        // Production guard: never lock in a missing robot or the deploy placeholder key.
         require(connectedRoomieRobotAddress != address(0), "Robot not configured before revoke");
-        require(keccak256(roomiePqcPublicKey) != keccak256(hex"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), "Placeholder PQC key cannot be locked in");
+        require(roomiePqcPubkeyHash != bytes32(0), "PQC key not configured before revoke");
+        require(block.timestamp >= lastConfigChangeTimestamp + REVOKE_DELAY, "Revoke delay active: 7 days after last config change");
         robotConfigUpdatable = false;
-        emit RobotConfigUpdatesRevoked(MASTER_CONTROLLER_WALLET, block.timestamp);
-        // If system was already locked with robot credentials, now fully immutable
-        if (systemPermanentlyLocked) {
-            emit SystemFullyImmutable(MASTER_CONTROLLER_WALLET, block.timestamp);
-        }
+        emit RobotConfigUpdatesRevoked(msg.sender, block.timestamp);
+        emit SystemFullyImmutable(msg.sender, block.timestamp);
     }
 
-    /// @notice View helper: is contract fully immutable?
     function isFullyImmutable() external view returns (bool) {
         return !robotConfigUpdatable && systemPermanentlyLocked;
     }
 
-    /// @notice View helper: hardcoded rules that robots enforce (returns mission)
     function getHardcodedRules() external pure returns (string memory mission, string memory constraints) {
         mission = DAO_MISSION;
-        constraints = "Offgrid only: Hindu temples 10000 dorms, Olympic pool, 1h meditation, phones in dorms, ayurveda medical/herbs, vertical-grow buffets 3x/day, solar/battery/AWG/composting toilets, 501(c)(7) 21+ weed-legal states, creator lifetime dorm. ONLY ALLOWED_INGREDIENTS (114) may be grown/held. 60-day cooldown. 5B DAI unlock. 100 LP/mo expire EOM, 50 LP proposal, 1:1 vote. Hybrid PQC MCU biometric.";
+        constraints = "Offgrid only: Hindu temples 10000 dorms, Olympic pool, 1h meditation, phones in dorms, ayurveda medical/herbs, vertical-grow buffets 3x/day, solar/battery/AWG/composting toilets, 501(c)(7) 21+ weed-legal states, creator lifetime dorm. ONLY ALLOWED_INGREDIENTS (114) may be grown/held. 60-day cooldown. 5B DAI unlock. 100 LP per 30-day bucket, 50 LP proposal, 1:1 vote. Hybrid WOTS (2144-byte pk) plus secp256k1 ECDSA. 7-day revoke delay; 2-day master rotation.";
     }
 
     function isAllowedFacilityTag(string calldata tag) external pure returns (bool) {
@@ -436,11 +456,6 @@ contract VerticalGrowIndiaIskonDAO {
             || h == keccak256(bytes("ONSITE_MEMBER_SMOKING_AREA"));
     }
 
-    function _isAllowedFacilityCalldata(string calldata tag) internal pure returns (bool) {
-        return _isAllowedFacility(tag);
-    }
-
-    /// @notice Exact-segment membership in ALLOWED_INGREDIENTS (case-sensitive, whole token).
     function isAllowedIngredient(string calldata ingredient) external pure returns (bool) {
         return _isAllowedIngredient(ingredient);
     }
@@ -451,7 +466,6 @@ contract VerticalGrowIndiaIskonDAO {
         return _contains(packed, string.concat("|", ingredient, "|"));
     }
 
-    /// @dev True if text contains at least one whole allowed-ingredient token.
     function _containsAllowedIngredient(string memory text) internal pure returns (bool) {
         bytes memory packed = bytes(ALLOWED_INGREDIENTS);
         uint256 start;
@@ -469,7 +483,6 @@ contract VerticalGrowIndiaIskonDAO {
         return false;
     }
 
-    // Case-insensitive ASCII substring (mission keywords); ingredient tokens stay exact-case via _contains.
     function _containsCI(string memory str, string memory substr) internal pure returns (bool) {
         bytes memory s = bytes(str);
         bytes memory p = bytes(substr);
@@ -490,9 +503,6 @@ contract VerticalGrowIndiaIskonDAO {
     }
 
     function _proposalAlignsWithMission(string memory description) internal pure returns (bool) {
-        // Simple on-chain mission alignment: description must contain at least one mission keyword.
-        // We check via substring containment using keccak window brute force for small strings.
-        // To keep gas low, we require description length >=10 and check via helper _contains.
         if (bytes(description).length < 10) return false;
         return _containsCI(description, "OFFGRID")
             || _containsCI(description, "ISKON")
@@ -550,111 +560,73 @@ contract VerticalGrowIndiaIskonDAO {
         return false;
     }
 
-    function _containsCalldata(string calldata str, string memory substr) internal pure returns (bool) {
-        bytes calldata s = bytes(str);
-        bytes memory p = bytes(substr);
-        if (p.length > s.length) return false;
-        for (uint i = 0; i <= s.length - p.length; i++) {
-            bool matchFound = true;
-            for (uint j = 0; j < p.length; j++) {
-                if (s[i + j] != p[j]) { matchFound = false; break; }
-            }
-            if (matchFound) return true;
-        }
-        return false;
-    }
-
-    // ── Hybrid PQC verification (Arbitrum One native) ─────────────────────────────────────
+    // ── Real hybrid verification: WOTS (post-quantum) + ECDSA (classical) ─────────────────
     /**
-     * @dev Hybrid verification: requires BOTH
-     *   - PQC binding: publicKey keccak !=0 and signature length enforces PQC presence
-     *   - Classical ECDSA: last 65 bytes of pqcSignature must be valid ECDSA over ethSignedHash
-     *     recovering to expectedSigner (master or robot). Biometric never on-chain; only pubkey.
-     * This is the native on-chain hybrid PQC security for Arbitrum One. Future robot MCU update
-     * replaces roomiePqcPublicKey via master wallet, then revoke makes immutable.
+     * @dev `payload` layout: WOTS sig (2144) || current WOTS pk (2144) || next WOTS pk (2144) || ECDSA (65).
+     *      Both halves are mandatory: a quantum adversary who breaks ECDSA still cannot forge the WOTS
+     *      signature, and an attacker who steals only the WOTS key still cannot sign as the expected signer.
+     *      The digest binds the next key, so the key rotation cannot be tampered with by a relayer.
+     * @return ok Whether both halves verified.
+     * @return nextKeyHash The commitment to install after a successful action (one-time-key guarantee).
      */
-
-    function _verifyHybridPQCSignature(
+    function _verifyHybrid(
         bytes32 messageHash,
-        bytes calldata pqcSignature,
-        bytes memory publicKey,
-        address expectedSigner
-    ) internal pure returns (bool) {
-        if (pqcSignature.length < 65) return false;
-        if (publicKey.length == 0) return false;
-        if (publicKey.length < 16) return false;
-        if (keccak256(publicKey) == bytes32(0)) return false;
-        if (messageHash == bytes32(0)) return false;
+        bytes calldata payload,
+        address expectedSigner,
+        bytes32 expectedPubkeyHash
+    ) internal pure returns (bool ok, bytes32 nextKeyHash) {
+        if (payload.length != HYBRID_PAYLOAD_LEN) return (false, bytes32(0));
+        if (messageHash == bytes32(0)) return (false, bytes32(0));
+        if (expectedSigner == address(0)) return (false, bytes32(0));
+        if (expectedPubkeyHash == bytes32(0)) return (false, bytes32(0));
 
-        // ECDSA part is last 65 bytes (hybrid: PQC_prefix || ECDSA)
+        bytes calldata wotsSig = payload[0:WOTS_PK_LEN];
+        bytes calldata wotsPk = payload[WOTS_PK_LEN:2 * WOTS_PK_LEN];
+        bytes calldata nextPk = payload[2 * WOTS_PK_LEN:3 * WOTS_PK_LEN];
+        bytes calldata ecdsa = payload[3 * WOTS_PK_LEN:HYBRID_PAYLOAD_LEN];
+
+        if (keccak256(wotsPk) != expectedPubkeyHash) return (false, bytes32(0));
+        nextKeyHash = keccak256(nextPk);
+        if (nextKeyHash == bytes32(0)) return (false, bytes32(0));
+
+        bytes32 digest = keccak256(abi.encodePacked(messageHash, nextKeyHash));
+        if (!Wots.verify(digest, wotsSig, wotsPk)) return (false, bytes32(0));
+
         bytes32 r;
         bytes32 s;
         uint8 v;
-        uint256 sigLen = pqcSignature.length;
         assembly {
-            let dataPtr := pqcSignature.offset
-            let ecdsaOffset := add(dataPtr, sub(sigLen, 65))
-            r := calldataload(ecdsaOffset)
-            s := calldataload(add(ecdsaOffset, 0x20))
-            v := byte(0, calldataload(add(ecdsaOffset, 0x40)))
+            r := calldataload(ecdsa.offset)
+            s := calldataload(add(ecdsa.offset, 0x20))
+            v := byte(0, calldataload(add(ecdsa.offset, 0x40)))
         }
         if (v < 27) v += 27;
-        if (v != 27 && v != 28) return false;
-        if (r == bytes32(0) || s == bytes32(0)) return false;
+        if (v != 27 && v != 28) return (false, bytes32(0));
+        if (r == bytes32(0) || s == bytes32(0)) return (false, bytes32(0));
 
-        // Ethereum signed message hash (personal_sign) and raw hash both accepted for hybrid flexibility
-        bytes32 ethSignedHash = keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", messageHash));
+        bytes32 ethSignedHash = keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", digest));
         address recovered = ecrecover(ethSignedHash, v, r, s);
-        if (recovered == address(0)) {
-            recovered = ecrecover(messageHash, v, r, s);
-            if (recovered == address(0)) return false;
-        }
-        if (expectedSigner != address(0) && recovered != expectedSigner) return false;
-
-        // PQC binding (production): signature must carry the current PQC public-key
-        // commitment as its first 32 bytes: keccak256(pqcPublicKey) || PQCproof... || ECDSA(65).
-        // Old signatures stop verifying after a key rotation; >=97 bytes required.
-        if (sigLen < 97) return false;
-        bytes32 pubkeyCommitment;
-        assembly {
-            pubkeyCommitment := calldataload(pqcSignature.offset)
-        }
-        if (pubkeyCommitment != keccak256(publicKey)) return false;
-        return true;
+        if (recovered == address(0)) recovered = ecrecover(digest, v, r, s);
+        if (recovered != expectedSigner) return (false, bytes32(0));
+        return (true, nextKeyHash);
     }
 
-    // Legacy wrapper for compatibility (no expected signer, only key hash check) – pure view for tests
-    function _verifyHybridPQCSignature(bytes32 messageHash, bytes calldata pqcSignature, bytes memory publicKey) internal view returns (bool) {
-        if (pqcSignature.length < 64) return false;
-        bytes32 computedKeyValidation = keccak256(publicKey);
-        return computedKeyValidation != bytes32(0) && messageHash != bytes32(0) && pqcSignature.length >= 64;
-    }
-
+    /// @notice Authenticated DAO attestation. Records a nonce-bound action hash (no treasury control).
     function executePqcSecuredDaoAction(bytes calldata actionData, uint256 providedNonce, bytes calldata pqcSignature) external {
+        require(!disbursementsPaused, "Disbursements paused");
         require(providedNonce == daoGovernanceNonce, "Invalid DAO nonce");
         bytes32 messageHash = keccak256(abi.encodePacked(actionData, providedNonce));
-        // Hybrid: requires master controller ECDSA + DAO PQC key binding
-        require(
-            _verifyHybridPQCSignature(messageHash, pqcSignature, daoPqcPublicKey, MASTER_CONTROLLER_WALLET),
-            "DAO PQC Failure: hybrid ECDSA+PQC invalid or signer not master"
-        );
-
+        (bool ok, bytes32 nextKeyHash) = _verifyHybrid(messageHash, pqcSignature, masterController, daoPqcPubkeyHash);
+        require(ok, "DAO PQC Failure: hybrid WOTS+ECDSA invalid or signer not master");
+        daoPqcPubkeyHash = nextKeyHash; // rotate after every use — WOTS keys are one-time
         daoGovernanceNonce++;
-        emit DAOActionExecutedWithPQC(providedNonce, "Action executed securely via hybrid PQC");
+        emit DAOActionExecutedWithPQC(providedNonce, messageHash);
     }
 
     /**
-     * @notice Robot-driven disbursement – mathematically timeout 60 days, PQC+biometric via MCU, vault OBS transfer,
-     *         hardcoded mission enforcement, proposal alignment (if linkedProposalId !=0).
-     * @param recipient Recipient (ISKON facility wallet)
-     * @param amount Amount of OBS (DAI-pegged) to disburse
-     * @param facilityTag Hardcoded facility type – must be one of allowed off-grid tags
-     * @param providedNonce Monotonic robot nonce
-     * @param missionLog Human-readable mission log – must reference DAO_MISSION keywords
-     * @param pqcSignature Hybrid signature: PQC_prefix || ECDSA_65 (signed by robot MCU private key + biometric attestation)
-     * @param linkedProposalId Optional proposal ID that authorizes this disbursement (0 to skip if no proposals yet, otherwise must be approved)
+     * @notice Robot-driven disbursement: 5B DAI unlock, 60-day cooldown, real hybrid WOTS+ECDSA,
+     *         proposal linkage, facility allowlist and mission log enforcement.
      */
-
     function executeIskonDisbursementWithPQC(
         address recipient,
         uint256 amount,
@@ -666,16 +638,15 @@ contract VerticalGrowIndiaIskonDAO {
     ) external {
         require(fundsUnlocked, "Treasury vault funds not unlocked via 5B DAI bonding curve");
         require(systemPermanentlyLocked, "System not locked with robot credentials");
+        require(!disbursementsPaused, "Disbursements paused");
         require(block.timestamp >= lastFundReleaseTimestamp + SPENDING_COOLDOWN, "Robot timeout active: Funds can only be released 1 time every 2 months");
         require(providedNonce == robotExecutionNonce, "Invalid execution nonce");
         require(recipient != address(0), "Invalid recipient");
         require(amount > 0, "Invalid amount");
-        require(_isAllowedFacilityCalldata(facilityTag), "Facility not in hardcoded off-grid ISKON allowlist");
+        require(_isAllowedFacility(facilityTag), "Facility not in hardcoded off-grid ISKON allowlist");
         require(_missioLogValid(missionLog), "MissionLog must reference hardcoded mission (offgrid/ISKON/vertical/battery/AWG)");
         require(obsVaultToken.balanceOf(address(this)) >= amount, "Insufficient vault OBS balance");
 
-        // Proposal system enforced by robot (production): every disbursement MUST link to
-        // an approved weighted-vote proposal within budget. No unlinked spending.
         require(linkedProposalId != 0, "Disbursement must link to approved proposal");
         require(linkedProposalId <= proposalCount, "Invalid linked proposal");
         Proposal storage prop = proposals[linkedProposalId];
@@ -687,14 +658,12 @@ contract VerticalGrowIndiaIskonDAO {
         prop.executed = true;
 
         bytes32 messageHash = keccak256(abi.encodePacked(msg.sender, recipient, amount, facilityTag, providedNonce, missionLog, linkedProposalId));
-        // Hybrid PQC (production): ECDSA must recover to the connected Roomie robot ONLY
-        // (no master-wallet relay fallback), bound to the current roomie PQC pubkey commitment.
-        bool validForRobot = _verifyHybridPQCSignature(messageHash, pqcSignature, roomiePqcPublicKey, connectedRoomieRobotAddress);
-        require(validForRobot, "Robot PQC Failure: hybrid ECDSA+PQC invalid, nonce mismatch, or biometric not attested via MCU pubkey");
+        (bool ok, bytes32 nextKeyHash) = _verifyHybrid(messageHash, pqcSignature, connectedRoomieRobotAddress, roomiePqcPubkeyHash);
+        require(ok, "Robot PQC Failure: hybrid WOTS+ECDSA invalid, nonce mismatch, or wrong key");
+        roomiePqcPubkeyHash = nextKeyHash; // rotate after every disbursement — WOTS keys are one-time
 
         robotExecutionNonce++;
-        lastFundReleaseTimestamp = block.timestamp; // Resets the 2-month rolling lock timer
-
+        lastFundReleaseTimestamp = block.timestamp;
         require(obsVaultToken.transfer(recipient, amount), "Vault token transfer failed");
 
         uint256 disbursementId = ++disbursementCount;
@@ -708,28 +677,18 @@ contract VerticalGrowIndiaIskonDAO {
             linkedProposalId: linkedProposalId,
             missionLog: missionLog
         });
-
         totalFundsDisbursedDAI += amount;
-
         emit FundsDisbursedByRobot(recipient, amount, facilityTag, missionLog, providedNonce);
     }
 
-    // ── Utilities ─────────────────────────────────────────────────────────────────────────
-    function _toString(uint256 value) internal pure returns (string memory) {
-        if (value == 0) return "0";
-        uint256 temp = value;
-        uint256 digits;
-        while (temp != 0) { digits++; temp /= 10; }
-        bytes memory buffer = new bytes(digits);
-        while (value != 0) { digits -= 1; buffer[digits] = bytes1(uint8(48 + uint256(value % 10))); value /= 10; }
-        return string(buffer);
-    }
-
-    // Views for offgrid verification
+    // ── Views ─────────────────────────────────────────────────────────────────────────────
     function getMemberCount() external view returns (uint256) { return memberList.length; }
     function getProposal(uint256 id) external view returns (Proposal memory) { return proposals[id]; }
     function getDisbursement(uint256 id) external view returns (DisbursementLog memory) { return disbursements[id]; }
     function getCurrentMonth() external view returns (uint256) { return _getCurrentMonth(); }
+    function getWotsParams() external pure returns (uint256 len, uint256 pkBytes, uint256 hybridBytes) {
+        return (67, WOTS_PK_LEN, HYBRID_PAYLOAD_LEN);
+    }
     function getTimeUntilNextDisbursement() external view returns (uint256) {
         if (block.timestamp >= lastFundReleaseTimestamp + SPENDING_COOLDOWN) return 0;
         return (lastFundReleaseTimestamp + SPENDING_COOLDOWN) - block.timestamp;

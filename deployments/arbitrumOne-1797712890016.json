@@ -1,0 +1,10 @@
+{
+  "network": "arbitrumOne",
+  "chainId": 42161,
+  "contractAddress": "0x065daAC1da822B884B2B96BBD92b6C8e23A0Db3e",
+  "masterController": "0xaF570ce3b32D765b1236635B0f541a7487A1fB8e",
+  "obsToken": "0x0EBa7906FbEF9cba9B18A25e407A004A7dd9eAc8",
+  "wotsVerifier": "0x13C5E242e0dE4edB17Eba6eB466Fb8Cda6440c92",
+  "deployedTx": "0x4ef22b648d8954e6d167517c99e763c738171668514a49b5ba57e081eea879af",
+  "verifiedAt": "2026-12-19T20:41:30.016Z"
+}

@@ -2,12 +2,22 @@
   "name": "vertical-grow-india-iskon-dao",
   "version": "1.0.0",
   "type": "module",
+  "scripts": {
+    "compile": "hardhat compile",
+    "test": "hardhat test test/VerticalGrowIndiaIskonDAO.test.js",
+    "test:forge": "forge test",
+    "test:all": "npm run test && npm run test:forge",
+    "simulate": "node scripts/simulate-onchain.mjs",
+    "keys": "node scripts/gen-wots.mjs",
+    "deploy": "node deploy.cjs"
+  },
   "devDependencies": {
     "@nomicfoundation/hardhat-toolbox": "^5.0.0",
     "hardhat": "^2.29.1"
   },
   "dependencies": {
     "@walletconnect/ethereum-provider": "^2.23.10",
+    "qrcode": "^1.5.4",
     "qrcode-terminal": "^0.12.0"
   }
 }
