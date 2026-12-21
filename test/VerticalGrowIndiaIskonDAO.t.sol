@@ -29,7 +29,7 @@ contract VerticalGrowIndiaIskonDAOTest is Test {
     MockERC20VaultForge vaultToken;
     WotsHarness harness;
 
-    address masterController = 0xaF570ce3b32D765b1236635B0f541a7487A1fB8e;
+    address setupController = 0xaF570ce3b32D765b1236635B0f541a7487A1fB8e;
     address iskonFacility = address(0x444);
     uint256 constant ROBOT_PRIV = 0x9999999999999999999999999999999999999999999999999999999999999999;
     address robot = vm.addr(ROBOT_PRIV);
@@ -45,8 +45,8 @@ contract VerticalGrowIndiaIskonDAOTest is Test {
         (robotSk, robotPk) = wotsKey(0x1234);
         harness = new WotsHarness();
         vaultToken = new MockERC20VaultForge();
-        dao = new VerticalGrowIndiaIskonDAO(address(vaultToken), robotPk, masterController);
-        vm.deal(masterController, 100 ether);
+        dao = new VerticalGrowIndiaIskonDAO(address(vaultToken), robotPk);
+        vm.deal(setupController, 100 ether);
         vm.deal(robot, 10 ether);
     }
 
@@ -105,7 +105,6 @@ contract VerticalGrowIndiaIskonDAOTest is Test {
 
     function approveAndPassProposal(uint256 budget) internal returns (uint256 id) {
         address member = address(uint160(0x1000 + memberNonce++));
-        vm.prank(masterController); dao.approveMember(member);
         vm.prank(member); dao.joinDAO();
         vm.prank(member); dao.createProposal("OFFGRID VERTICAL GROW INDIA ISKON solar", budget, 1);
         id = dao.proposalCount();
@@ -115,12 +114,10 @@ contract VerticalGrowIndiaIskonDAOTest is Test {
 
     // ── Tests ─────────────────────────────────────────────────────────────────────────────
     function test_DeploymentConstants() public view {
-        assertEq(dao.MASTER_CONTROLLER_WALLET(), masterController);
-        assertEq(dao.masterController(), masterController);
-        assertEq(dao.OBS_TOKEN_ADDRESS(), 0x0EBa7906FbEF9cba9B18A25e407A004A7dd9eAc8);
-        assertEq(dao.PQC_WOTS_VERIFIER(), 0x13C5E242e0dE4edB17Eba6eB466Fb8Cda6440c92);
+        assertEq(dao.PQC_SETUP_CONTROLLER(), setupController);
+        assertEq(dao.OBS_TOKEN_ADDRESS(), 0x57f77AeD5605Be539C055A56fB267D38d794Ec4A);
+        assertEq(dao.PQC_WOTS_VERIFIER(), 0x5158443984BC23AAEdcc920Ee39e3f2fEA1E4588);
         assertEq(dao.DORMS_PER_FACILITY(), 10_000);
-        assertFalse(dao.membershipOpen());
         assertEq(dao.ALLOWED_INGREDIENT_COUNT(), 114);
         assertTrue(dao.isAllowedIngredient("Jackfruit"));
         assertFalse(dao.isAllowedIngredient("Jack"));
@@ -129,7 +126,6 @@ contract VerticalGrowIndiaIskonDAOTest is Test {
         assertEq(dao.PROPOSAL_COST_LP(), 50 ether);
         assertEq(dao.SPENDING_COOLDOWN(), 60 days);
         assertEq(dao.REVOKE_DELAY(), 7 days);
-        assertEq(dao.MASTER_TRANSFER_DELAY(), 2 days);
         (uint256 len, uint256 pkBytes, uint256 hybridBytes) = dao.getWotsParams();
         assertEq(len, 67);
         assertEq(pkBytes, 2144);
@@ -138,7 +134,6 @@ contract VerticalGrowIndiaIskonDAOTest is Test {
 
     function test_MemberJoinAndMonthlyLpExpiry() public {
         address newMember = address(0x111);
-        vm.prank(masterController); dao.approveMember(newMember);
         vm.prank(newMember); dao.joinDAO();
         assertEq(dao.getVotingPower(newMember), 100 ether);
         vm.warp(block.timestamp + 31 days);
@@ -149,12 +144,10 @@ contract VerticalGrowIndiaIskonDAOTest is Test {
 
     function test_ProposalCostAndWeightedVoting() public {
         address member = address(0x111);
-        vm.prank(masterController); dao.approveMember(member);
         vm.prank(member); dao.joinDAO();
         vm.prank(member); dao.createProposal("OFFGRID VERTICAL GROW INDIA ISKON solar", 100 ether, 7);
         assertEq(dao.getVotingPower(member), 50 ether);
         address voter = address(0x222);
-        vm.prank(masterController); dao.approveMember(voter);
         vm.prank(voter); dao.joinDAO();
         vm.prank(voter); dao.vote(1, true);
         assertEq(dao.getVotingPower(voter), 0);
@@ -165,39 +158,27 @@ contract VerticalGrowIndiaIskonDAOTest is Test {
 
     function test_ProposalMissionAlignmentEnforced() public {
         address m = address(0x333);
-        vm.prank(masterController); dao.approveMember(m);
         vm.prank(m); dao.joinDAO();
         vm.expectRevert("Proposal must align with off-grid ISKON mission");
         vm.prank(m); dao.createProposal("random no keywords here proposal", 10 ether, 7);
     }
 
-    function test_MasterRobotLockRevocationDelayAndImmutability() public {
-        vm.prank(masterController); dao.setupRoomieRobotAndLock(robot, robotPk);
+    function test_SetupControllerLockRevocationDelayAndImmutability() public {
+        vm.prank(setupController); dao.setupRoomieRobotAndLock(robot, robotPk);
         assertEq(dao.connectedRoomieRobotAddress(), robot);
         assertEq(dao.roomiePqcPubkeyHash(), keccak256(robotPk));
         assertTrue(dao.systemPermanentlyLocked());
         assertTrue(dao.robotConfigUpdatable());
         vm.expectRevert("Revoke delay active: 7 days after last config change");
-        vm.prank(masterController); dao.revokeRobotConfigUpdates();
+        vm.prank(setupController); dao.revokeRobotConfigUpdates();
         vm.warp(block.timestamp + 8 days);
-        vm.prank(masterController); dao.revokeRobotConfigUpdates();
+        vm.prank(setupController); dao.revokeRobotConfigUpdates();
         assertFalse(dao.robotConfigUpdatable());
         assertTrue(dao.isFullyImmutable());
         vm.expectRevert("Robot configuration updates permanently locked");
-        vm.prank(masterController); dao.setupRoomieRobotAndLock(robot, robotPk);
-        vm.expectRevert("Unauthorized: Master Controller only");
+        vm.prank(setupController); dao.setupRoomieRobotAndLock(robot, robotPk);
+        vm.expectRevert("Unauthorized: PQC setup controller only");
         dao.setupRoomieRobotAndLock(robot, robotPk);
-    }
-
-    function test_MasterRotationTwoStep() public {
-        vm.expectRevert("Unauthorized: Master Controller only");
-        dao.queueMasterTransfer(address(0x555));
-        vm.prank(masterController); dao.queueMasterTransfer(address(0x555));
-        vm.expectRevert("Master transfer delay active");
-        vm.prank(address(0x555)); dao.acceptMasterControl();
-        vm.warp(block.timestamp + 3 days);
-        vm.prank(address(0x555)); dao.acceptMasterControl();
-        assertEq(dao.masterController(), address(0x555));
     }
 
     function test_BondingCurveUnlock() public {
@@ -222,7 +203,7 @@ contract VerticalGrowIndiaIskonDAOTest is Test {
 
     function test_DisbursementWithHybridAndTimeout() public {
         unlock();
-        vm.prank(masterController); dao.setupRoomieRobotAndLock(robot, robotPk);
+        vm.prank(setupController); dao.setupRoomieRobotAndLock(robot, robotPk);
         vaultToken.mint(address(dao), 10000 ether);
         uint256 id = approveAndPassProposal(1000 ether);
 
@@ -257,7 +238,7 @@ contract VerticalGrowIndiaIskonDAOTest is Test {
 
     function test_BadFacilityAndMissionRejected() public {
         unlock();
-        vm.prank(masterController); dao.setupRoomieRobotAndLock(robot, robotPk);
+        vm.prank(setupController); dao.setupRoomieRobotAndLock(robot, robotPk);
         vaultToken.mint(address(dao), 1000 ether);
         uint256 id = approveAndPassProposal(1000 ether);
         uint256 nonce = dao.robotExecutionNonce();
@@ -276,7 +257,7 @@ contract VerticalGrowIndiaIskonDAOTest is Test {
 
     function test_WrongWotsKeyRejected() public {
         unlock();
-        vm.prank(masterController); dao.setupRoomieRobotAndLock(robot, robotPk);
+        vm.prank(setupController); dao.setupRoomieRobotAndLock(robot, robotPk);
         vaultToken.mint(address(dao), 1000 ether);
         uint256 id = approveAndPassProposal(1000 ether);
         uint256 nonce = dao.robotExecutionNonce();
@@ -290,21 +271,5 @@ contract VerticalGrowIndiaIskonDAOTest is Test {
         vm.expectRevert("Robot PQC Failure: hybrid WOTS+ECDSA invalid, nonce mismatch, or wrong key");
         vm.prank(robot);
         dao.executeIskonDisbursementWithPQC(iskonFacility, amount, tag, nonce, log, hybrid(h, wrongSk, wrongPk, freshPk(), ROBOT_PRIV), id);
-    }
-
-    function test_PauseBlocksDisbursement() public {
-        unlock();
-        vm.prank(masterController); dao.setupRoomieRobotAndLock(robot, robotPk);
-        vm.prank(masterController); dao.setDisbursementsPaused(true);
-        vaultToken.mint(address(dao), 1000 ether);
-        uint256 id = approveAndPassProposal(1000 ether);
-        uint256 nonce = dao.robotExecutionNonce();
-        uint256 amount = 10 ether;
-        string memory tag = "VERTICAL_GROW_INDIA_OFFGRID";
-        string memory log = "OFFGRID VERTICAL GROW ISKON battery";
-        bytes32 h = keccak256(abi.encodePacked(robot, iskonFacility, amount, tag, nonce, log, id));
-        vm.expectRevert("Disbursements paused");
-        vm.prank(robot);
-        dao.executeIskonDisbursementWithPQC(iskonFacility, amount, tag, nonce, log, hybrid(h, robotSk, robotPk, freshPk(), ROBOT_PRIV), id);
     }
 }

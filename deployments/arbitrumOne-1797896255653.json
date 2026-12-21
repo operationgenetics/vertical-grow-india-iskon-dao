@@ -1,0 +1,9 @@
+{
+  "network": "arbitrumOne",
+  "chainId": 42161,
+  "contractAddress": "0xE797761C61250E85bbBe182ce4fC33943bD6886F",
+  "pqcSetupController": "0xaF570ce3b32D765b1236635B0f541a7487A1fB8e",
+  "obsToken": "0x57f77AeD5605Be539C055A56fB267D38d794Ec4A",
+  "wotsVerifier": "0x5158443984BC23AAEdcc920Ee39e3f2fEA1E4588",
+  "deployedAt": "2026-12-21T23:37:35.652Z"
+}

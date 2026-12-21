@@ -15,8 +15,8 @@ import { generateWots, makeHybrid } from "../test/helpers/wots.mjs";
 
 const RPC = "http://127.0.0.1:8545";
 const CHAIN_ID = 31337;
-const OBS = "0x0EBa7906FbEF9cba9B18A25e407A004A7dd9eAc8";
-const MASTER = "0xaF570ce3b32D765b1236635B0f541a7487A1fB8e";
+const OBS = "0x57f77AeD5605Be539C055A56fB267D38d794Ec4A";
+const SETUP_CONTROLLER = "0xaF570ce3b32D765b1236635B0f541a7487A1fB8e";
 const FUNDING_GOAL = ethers.parseUnits("5000000000", 18);
 const GAS = { gasLimit: 2000000 }; // explicit limit: anvil estimation can under-estimate staticcall paths
 const ARTIFACT = path.resolve("artifacts/contracts/VerticalGrowIndiaIskonDAO.sol/VerticalGrowIndiaIskonDAO.json");
@@ -111,31 +111,31 @@ async function main() {
     const mockObs = new ethers.Contract(OBS, mockArtifact.abi, deployer);
     console.log("1. OBS mock etched at hardcoded address:", OBS);
 
-    // 2. Deploy vault and DAO. Master may be a multisig in production; here we impersonate the hardcoded EOA.
+    // 2. Deploy vault and DAO. The only privileged address is the hardcoded, non-rotatable setup controller.
     const vaultFactory = new ethers.ContractFactory(vaultArtifact.abi, vaultArtifact.bytecode, deployer);
     const vault = await vaultFactory.deploy();
     await vault.waitForDeployment();
 
     const robotKey = generateWots();
     const daoFactory = new ethers.ContractFactory(artifact.abi, artifact.bytecode, deployer);
-    dao = await daoFactory.deploy(await vault.getAddress(), robotKey.pubkey, MASTER, { gasLimit: 12000000 });
+    dao = await daoFactory.deploy(await vault.getAddress(), robotKey.pubkey, { gasLimit: 12000000 });
     await dao.waitForDeployment();
     const daoAddr = await dao.getAddress();
     const codeBytes = ((await provider.getCode(daoAddr)).length - 2) / 2;
     if (codeBytes > 24576) throw new Error(`Bytecode ${codeBytes} exceeds EIP-170 limit`);
     console.log("2. DAO deployed at:", daoAddr, "| runtime bytecode:", codeBytes, "bytes");
 
-    await provider.send("anvil_impersonateAccount", [MASTER]);
-    await provider.send("anvil_setBalance", [MASTER, ethers.toBeHex(ethers.parseEther("100"))]);
-    const master = await provider.getSigner(MASTER);
+    await provider.send("anvil_impersonateAccount", [SETUP_CONTROLLER]);
+    await provider.send("anvil_setBalance", [SETUP_CONTROLLER, ethers.toBeHex(ethers.parseEther("100"))]);
+    const setupSigner = await provider.getSigner(SETUP_CONTROLLER);
 
     const robot = ethers.Wallet.createRandom().connect(provider);
     const recipient = ethers.Wallet.createRandom().connect(provider);
     await send(deployer.sendTransaction({ to: robot.address, value: ethers.parseEther("10") }), "fund robot");
-    console.log("3. Master impersonated; robot ECDSA wallet:", robot.address);
+    console.log("3. Hardcoded setup controller impersonated; robot ECDSA wallet:", robot.address);
 
     // 4. Configure robot WOTS key (only its hash is stored).
-    await send(dao.connect(master).setupRoomieRobotAndLock(robot.address, robotKey.pubkey, GAS), "setup robot");
+    await send(dao.connect(setupSigner).setupRoomieRobotAndLock(robot.address, robotKey.pubkey, GAS), "setup robot");
     const storedHash = await dao.roomiePqcPubkeyHash();
     if (storedHash !== ethers.keccak256(robotKey.pubkey)) throw new Error("PQC key hash mismatch");
     console.log("4. Robot linked; stored WOTS key hash:", storedHash.slice(0, 18) + "...");
@@ -153,8 +153,7 @@ async function main() {
     // 6. Member -> proposal -> weighted vote.
     const proposer = ethers.Wallet.createRandom().connect(provider);
     await send(deployer.sendTransaction({ to: proposer.address, value: ethers.parseEther("2") }), "fund proposer");
-    await send(dao.connect(master).approveMember(proposer.address, GAS), "approve member");
-    await send(dao.connect(proposer).joinDAO(await withNonce(proposer)), "join DAO");
+    await send(dao.connect(proposer).joinDAO(await withNonce(proposer)), "join DAO (permissionless)");
 
     async function makeProposal(budget, description) {
       await send(dao.connect(proposer).createProposal(description, budget, 1, await withNonce(proposer)), "create proposal");
@@ -210,11 +209,11 @@ async function main() {
     console.log("9. Disbursement #2 confirmed after cooldown | count:", (await dao.disbursementCount()).toString());
 
     // 10. Delayed irreversible lock (re-configure to reset the 7-day window first).
-    await send(dao.connect(master).setupRoomieRobotAndLock(robot.address, robotKey.pubkey, GAS), "re-configure robot");
-    await expectRevert(dao.connect(master).revokeRobotConfigUpdates(GAS), "Revoke delay active", provider);
+    await send(dao.connect(setupSigner).setupRoomieRobotAndLock(robot.address, robotKey.pubkey, GAS), "re-configure robot");
+    await expectRevert(dao.connect(setupSigner).revokeRobotConfigUpdates(GAS), "Revoke delay active", provider);
     await provider.send("anvil_increaseTime", [8 * 24 * 60 * 60]);
     await provider.send("anvil_mine", []);
-    await send(dao.connect(master).revokeRobotConfigUpdates(GAS), "final revoke");
+    await send(dao.connect(setupSigner).revokeRobotConfigUpdates(GAS), "final revoke");
     if (!(await dao.isFullyImmutable())) throw new Error("Contract not immutable after revoke");
     console.log("10. Contract fully immutable after 7-day revoke delay");
 

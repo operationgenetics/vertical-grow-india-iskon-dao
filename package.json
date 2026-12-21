@@ -8,6 +8,7 @@
     "test:forge": "forge test",
     "test:all": "npm run test && npm run test:forge",
     "simulate": "node scripts/simulate-onchain.mjs",
+    "decode:events": "node scripts/decode-events.mjs",
     "keys": "node scripts/gen-wots.mjs",
     "deploy": "node deploy.cjs"
   },

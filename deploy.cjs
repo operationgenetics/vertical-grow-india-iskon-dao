@@ -19,9 +19,9 @@ process.on("unhandledRejection", (err) => {
 
 const ARBITRUM_RPC = "https://arb1.arbitrum.io/rpc";
 const CHAIN_ID = 42161;
-const EXPECTED_OBS_TOKEN = "0x0EBa7906FbEF9cba9B18A25e407A004A7dd9eAc8";
-const EXPECTED_VERIFIER = "0x13C5E242e0dE4edB17Eba6eB466Fb8Cda6440c92";
-const DEFAULT_MASTER = "0xaF570ce3b32D765b1236635B0f541a7487A1fB8e";
+const EXPECTED_OBS_TOKEN = "0x57f77AeD5605Be539C055A56fB267D38d794Ec4A";
+const EXPECTED_VERIFIER = "0x5158443984BC23AAEdcc920Ee39e3f2fEA1E4588";
+const SETUP_CONTROLLER = "0xaF570ce3b32D765b1236635B0f541a7487A1fB8e"; // hardcoded in the contract
 const WOTS_PUBKEY_BYTES = 2144;
 const contractArtifactPath = path.join(__dirname, "artifacts/contracts/VerticalGrowIndiaIskonDAO.sol/VerticalGrowIndiaIskonDAO.json");
 
@@ -106,16 +106,16 @@ async function waitForReceiptWithRetry(txHash, provider, maxRetries = 30, interv
   throw new Error("Transaction receipt not found after timeout.");
 }
 
-async function verifyDeployment(address, signer, staticProvider, masterController) {
+async function verifyDeployment(address, signer, staticProvider) {
   console.log("\nVerifying deployed contract on Arbitrum One...");
   if (!ethers.isAddress(address)) throw new Error("Invalid contract address in receipt");
   const code = await staticProvider.getCode(address);
   if (code === "0x") throw new Error("No code at deployed address");
 
   const dao = new ethers.Contract(address, contractArtifact.abi, signer);
-  const [obs, master, verifier, params, unlocked, goal] = await Promise.all([
+  const [obs, setup, verifier, params, unlocked, goal] = await Promise.all([
     dao.OBS_TOKEN_ADDRESS(),
-    dao.masterController(),
+    dao.PQC_SETUP_CONTROLLER(),
     dao.obsWotsVerifier(),
     dao.getWotsParams(),
     dao.fundsUnlocked(),
@@ -124,7 +124,7 @@ async function verifyDeployment(address, signer, staticProvider, masterControlle
 
   const checks = [
     ["OBS address", obs.toLowerCase() === EXPECTED_OBS_TOKEN.toLowerCase()],
-    ["Master controller", master.toLowerCase() === masterController.toLowerCase()],
+    ["PQC setup controller (fixed)", setup.toLowerCase() === SETUP_CONTROLLER.toLowerCase()],
     ["WOTS verifier binding", verifier.toLowerCase() === EXPECTED_VERIFIER.toLowerCase()],
     ["Verifier connected to OBS", await dao.isVerifierConnectedToOBS()],
     ["WOTS params (67/2144/6497)", params[0] === 67n && params[1] === 2144n && params[2] === 6497n],
@@ -138,7 +138,7 @@ async function verifyDeployment(address, signer, staticProvider, masterControlle
     network: "arbitrumOne",
     chainId: CHAIN_ID,
     contractAddress: address,
-    masterController,
+    pqcSetupController: SETUP_CONTROLLER,
     obsToken: EXPECTED_OBS_TOKEN,
     wotsVerifier: EXPECTED_VERIFIER,
     deployedAt: new Date().toISOString(),
@@ -152,13 +152,11 @@ async function verifyDeployment(address, signer, staticProvider, masterControlle
 
 async function main() {
   // ── Configuration from environment (no private keys ever read from disk) ──
-  const masterController = process.env.MASTER_CONTROLLER || DEFAULT_MASTER;
-  if (!ethers.isAddress(masterController)) throw new Error("MASTER_CONTROLLER must be a valid address");
   const daoWotsPubkey = process.env.DAO_WOTS_PUBKEY;
   if (!daoWotsPubkey || !/^0x[0-9a-fA-F]+$/.test(daoWotsPubkey) || (daoWotsPubkey.length - 2) / 2 !== WOTS_PUBKEY_BYTES) {
     throw new Error("DAO_WOTS_PUBKEY must be a 0x-prefixed 2144-byte WOTS public key. Generate it with: node scripts/gen-wots.mjs");
   }
-  console.log(`Master controller: ${masterController}`);
+  console.log(`PQC setup controller (hardcoded, non-rotatable): ${SETUP_CONTROLLER}`);
   console.log(`DAO WOTS public key: ${daoWotsPubkey.slice(0, 12)}... (${WOTS_PUBKEY_BYTES} bytes)`);
 
   // Auto-refreshing pairing: a fresh QR is written to deploy-session.png/.txt every
@@ -187,7 +185,7 @@ async function main() {
   console.log(`Verified wallet network: Arbitrum One (42161). Deployer: ${deployerAddress}`);
 
   const factory = new ethers.ContractFactory(contractArtifact.abi, contractArtifact.bytecode, signer);
-  const unsignedDeploy = await factory.getDeployTransaction(EXPECTED_OBS_TOKEN, daoWotsPubkey, masterController);
+  const unsignedDeploy = await factory.getDeployTransaction(EXPECTED_OBS_TOKEN, daoWotsPubkey);
 
   // HARCODED ARBITRUM ONE GAS: fee params are fetched from the Arbitrum RPC and pinned
   // onto the transaction, so the wallet cannot fall back to Ethereum-mainnet gas pricing.
@@ -268,14 +266,15 @@ async function main() {
   console.log(`VerticalGrowIndiaIskonDAO: ${contractAddress}`);
   console.log(`==========================================\n`);
 
-  await verifyDeployment(contractAddress, signer, staticArbProvider, masterController);
+  await verifyDeployment(contractAddress, signer, staticArbProvider);
 
-  console.log("\nNEXT STEPS (do these from the MASTER CONTROLLER wallet):");
+  console.log("\nNEXT STEPS (do these from the hardcoded PQC SETUP CONTROLLER wallet):");
   console.log("1. Generate a Roomie robot WOTS keypair: node scripts/gen-wots.mjs");
   console.log("2. setupRoomieRobotAndLock(robotAddress, robotWotsPubkey) — stores only its keccak256 hash.");
-  console.log("3. Wait 7+ days, then revokeRobotConfigUpdates() to make the contract immutable.");
+  console.log("3. Wait 7+ days, then revokeRobotConfigUpdates() to make the keys permanently immutable.");
   console.log("4. updateDaoPqcPublicKey(daoWotsPubkey) can be done before revoke if rotating the DAO key.");
-  console.log("5. Funds unlock automatically when OBS totalDaiCollected() >= 5B DAI. Robot disburses 1x/60 days via an approved proposal, with WOTS+ECDSA hybrid signature.");
+  console.log("5. Membership is open: any wallet calls joinDAO() once and claims 100 LP per 30-day bucket.");
+  console.log("6. Funds unlock automatically when OBS totalDaiCollected() >= 5B DAI. Robot disburses 1x/60 days via an approved proposal, with WOTS+ECDSA hybrid signature.");
 
   try { await wcProvider.disconnect(); } catch (e) {}
   process.exit(0);

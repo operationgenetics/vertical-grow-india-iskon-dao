@@ -4,10 +4,10 @@ import { generateWots, signWots, verifyWots, makeHybrid, WOTS_PK_LEN, HYBRID_LEN
 const { ethers, network } = pkg;
 
 describe("VerticalGrowIndiaIskonDAO - Production Test Suite (real hybrid WOTS + ECDSA)", function () {
-  let dao, mockVault, mockOBS, owner, attacker, masterSigner, robot, robotKey, iskonRecipient;
-  const EXPECTED_OBS_TOKEN = "0x0EBa7906FbEF9cba9B18A25e407A004A7dd9eAc8";
-  const EXPECTED_VERIFIER = "0x13C5E242e0dE4edB17Eba6eB466Fb8Cda6440c92";
-  const EXPECTED_MASTER_WALLET = "0xaF570ce3b32D765b1236635B0f541a7487A1fB8e";
+  let dao, mockVault, mockOBS, owner, attacker, setupSigner, robot, robotKey, iskonRecipient;
+  const EXPECTED_OBS_TOKEN = "0x57f77AeD5605Be539C055A56fB267D38d794Ec4A";
+  const EXPECTED_VERIFIER = "0x5158443984BC23AAEdcc920Ee39e3f2fEA1E4588";
+  const PQC_SETUP_CONTROLLER = "0xaF570ce3b32D765b1236635B0f541a7487A1fB8e";
   const FUNDING_GOAL = 5_000_000_000n * 10n ** 18n;
   const ONE_HUNDRED = 100n * 10n ** 18n;
   const FIFTY = 50n * 10n ** 18n;
@@ -30,7 +30,6 @@ describe("VerticalGrowIndiaIskonDAO - Production Test Suite (real hybrid WOTS + 
   async function createApprovedProposal(budget, description = "OFFGRID VERTICAL GROW INDIA ISKON solar facility") {
     const proposer = ethers.Wallet.createRandom().connect(ethers.provider);
     await owner.sendTransaction({ to: proposer.address, value: ethers.parseEther("2") });
-    await dao.connect(masterSigner).approveMember(proposer.address);
     await dao.connect(proposer).joinDAO();
     await dao.connect(proposer).createProposal(description, budget, 1);
     const id = await dao.proposalCount();
@@ -65,12 +64,10 @@ describe("VerticalGrowIndiaIskonDAO - Production Test Suite (real hybrid WOTS + 
 
     robotKey = generateWots();
     const DAOFactory = await ethers.getContractFactory("VerticalGrowIndiaIskonDAO");
-    dao = await DAOFactory.deploy(await mockVault.getAddress(), robotKey.pubkey, EXPECTED_MASTER_WALLET);
+    dao = await DAOFactory.deploy(await mockVault.getAddress(), robotKey.pubkey);
     await dao.waitForDeployment();
 
-    masterSigner = await impersonate(EXPECTED_MASTER_WALLET);
-    await dao.connect(masterSigner).approveMember(attacker.address);
-    await dao.connect(masterSigner).approveMember(owner.address);
+    setupSigner = await impersonate(PQC_SETUP_CONTROLLER);
 
     robot = ethers.Wallet.createRandom().connect(ethers.provider);
     iskonRecipient = ethers.Wallet.createRandom().connect(ethers.provider);
@@ -82,18 +79,29 @@ describe("VerticalGrowIndiaIskonDAO - Production Test Suite (real hybrid WOTS + 
 
   // ── 1. Constants & configuration ────────────────────────────────────────────────────────
   describe("1. Hardcoded security & constants", function () {
-    it("hardcodes OBS, verifier, master, funding goal, LP and cooldown", async function () {
+    it("hardcodes OBS, verifier, setup controller, funding goal, LP and cooldown", async function () {
       expect(await dao.OBS_TOKEN_ADDRESS()).to.equal(EXPECTED_OBS_TOKEN);
-      expect(await dao.MASTER_CONTROLLER_WALLET()).to.equal(EXPECTED_MASTER_WALLET);
-      expect(await dao.masterController()).to.equal(EXPECTED_MASTER_WALLET);
+      expect(await dao.PQC_SETUP_CONTROLLER()).to.equal(PQC_SETUP_CONTROLLER);
       expect(await dao.PQC_WOTS_VERIFIER()).to.equal(EXPECTED_VERIFIER);
-      expect(await dao.CREATOR_WALLET()).to.equal(EXPECTED_MASTER_WALLET);
+      expect(await dao.CREATOR_WALLET()).to.equal(PQC_SETUP_CONTROLLER);
       expect(await dao.FUNDING_GOAL_DAI()).to.equal(FUNDING_GOAL);
       expect(await dao.MONTHLY_LP_GRANT()).to.equal(ONE_HUNDRED);
       expect(await dao.PROPOSAL_COST_LP()).to.equal(FIFTY);
       expect(await dao.SPENDING_COOLDOWN()).to.equal(60 * 24 * 60 * 60);
       expect(await dao.REVOKE_DELAY()).to.equal(7 * 24 * 60 * 60);
-      expect(await dao.MASTER_TRANSFER_DELAY()).to.equal(2 * 24 * 60 * 60);
+    });
+
+    it("has no master role, no pause and no ETH recovery function", async function () {
+      const iface = dao.interface;
+      const names = Object.values(iface.fragments)
+        .filter((f) => f.type === "function")
+        .map((f) => f.name);
+      for (const gone of [
+        "masterController", "queueMasterTransfer", "acceptMasterControl", "cancelMasterTransfer",
+        "approveMember", "setMembershipOpen", "setDisbursementsPaused", "sweepETH",
+      ]) expect(names, gone).to.not.include(gone);
+      expect(names).to.include("PQC_SETUP_CONTROLLER");
+      expect(names).to.include("joinDAO");
     });
 
     it("exposes mission, facility allowlist and 114 exact ingredients", async function () {
@@ -134,26 +142,23 @@ describe("VerticalGrowIndiaIskonDAO - Production Test Suite (real hybrid WOTS + 
       await expect(owner.sendTransaction({ to: await dao.getAddress(), value: ethers.parseEther("1") })).to.be.revertedWith("ETH not accepted: use OBS vault token");
     });
 
-    it("sweeps forced ETH back to master", async function () {
+    it("rejects ETH and has no recovery path", async function () {
       const daoAddr = await dao.getAddress();
-      await network.provider.send("hardhat_setBalance", [daoAddr, "0xDE0B6B3A7640000"]); // 1 ETH
-      await expect(dao.connect(masterSigner).sweepETH(attacker.address)).to.emit(dao, "EthSwept");
-      expect(await ethers.provider.getBalance(daoAddr)).to.equal(0n);
-      await expect(dao.connect(attacker).sweepETH(attacker.address)).to.be.revertedWith("Unauthorized: Master Controller only");
+      await network.provider.send("hardhat_setBalance", [daoAddr, "0xDE0B6B3A7640000"]); // forced ETH
+      expect(await ethers.provider.getBalance(daoAddr)).to.equal(ethers.parseEther("1"));
+      await expect(owner.sendTransaction({ to: daoAddr, value: ethers.parseEther("1") }))
+        .to.be.revertedWith("ETH not accepted: use OBS vault token");
     });
   });
 
   // ── 2. Membership & voting ──────────────────────────────────────────────────────────────
   describe("2. Membership and weighted voting", function () {
-    it("gates membership behind master approval", async function () {
-      expect(await dao.membershipOpen()).to.equal(false);
+    it("allows permissionless self-join and rejects a second join", async function () {
       const stranger = ethers.Wallet.createRandom().connect(ethers.provider);
       await owner.sendTransaction({ to: stranger.address, value: ethers.parseEther("1") });
-      await expect(dao.connect(stranger).joinDAO()).to.be.revertedWith("Membership not approved");
-      await expect(dao.connect(stranger).approveMember(stranger.address)).to.be.revertedWith("Unauthorized: Master Controller only");
-      await dao.connect(masterSigner).approveMember(stranger.address);
-      await dao.connect(stranger).joinDAO();
+      await expect(dao.connect(stranger).joinDAO()).to.emit(dao, "MemberJoined");
       expect(await dao.getVotingPower(stranger.address)).to.equal(ONE_HUNDRED);
+      await expect(dao.connect(stranger).joinDAO()).to.be.revertedWith("Already a member");
     });
 
     it("expires LP after 30 days and allows re-claim", async function () {
@@ -247,7 +252,7 @@ describe("VerticalGrowIndiaIskonDAO - Production Test Suite (real hybrid WOTS + 
       const VaultFactory = await ethers.getContractFactory("MockERC20Vault");
       const v2 = await VaultFactory.deploy(); await v2.waitForDeployment();
       const DAOFactory = await ethers.getContractFactory("VerticalGrowIndiaIskonDAO");
-      const dao2 = await DAOFactory.deploy(await v2.getAddress(), robotKey.pubkey, EXPECTED_MASTER_WALLET);
+      const dao2 = await DAOFactory.deploy(await v2.getAddress(), robotKey.pubkey);
       await dao2.waitForDeployment();
       expect(await dao2.isFundsUnlockedView()).to.equal(false);
       await (await dao2.checkAndUnlockFunds()).wait();
@@ -257,60 +262,57 @@ describe("VerticalGrowIndiaIskonDAO - Production Test Suite (real hybrid WOTS + 
   });
 
   // ── 5. Key management ───────────────────────────────────────────────────────────────────
-  describe("5. Robot/PQC setup, master rotation, immutability", function () {
-    it("rejects unauthorized setup, key update, revoke and pause", async function () {
-      await expect(dao.connect(attacker).setupRoomieRobotAndLock(robot.address, robotKey.pubkey)).to.be.revertedWith("Unauthorized: Master Controller only");
-      await expect(dao.connect(attacker).updateDaoPqcPublicKey(robotKey.pubkey)).to.be.revertedWith("Unauthorized: Master Controller only");
-      await expect(dao.connect(attacker).revokeRobotConfigUpdates()).to.be.revertedWith("Unauthorized: Master Controller only");
-      await expect(dao.connect(attacker).setDisbursementsPaused(true)).to.be.revertedWith("Unauthorized: Master Controller only");
+  describe("5. Robot/PQC setup by the fixed controller, immutability", function () {
+    it("rejects unauthorized setup, key update and revoke", async function () {
+      await expect(dao.connect(attacker).setupRoomieRobotAndLock(robot.address, robotKey.pubkey)).to.be.revertedWith("Unauthorized: PQC setup controller only");
+      await expect(dao.connect(attacker).updateDaoPqcPublicKey(robotKey.pubkey)).to.be.revertedWith("Unauthorized: PQC setup controller only");
+      await expect(dao.connect(attacker).revokeRobotConfigUpdates()).to.be.revertedWith("Unauthorized: PQC setup controller only");
     });
 
     it("stores only the WOTS public-key hash and allows updates", async function () {
-      await dao.connect(masterSigner).setupRoomieRobotAndLock(robot.address, robotKey.pubkey);
+      await dao.connect(setupSigner).setupRoomieRobotAndLock(robot.address, robotKey.pubkey);
       expect(await dao.connectedRoomieRobotAddress()).to.equal(robot.address);
       expect(await dao.roomiePqcPubkeyHash()).to.equal(ethers.keccak256(robotKey.pubkey));
       expect(await dao.systemPermanentlyLocked()).to.equal(true);
       const kp2 = generateWots();
       const robot2 = ethers.Wallet.createRandom().address;
-      await dao.connect(masterSigner).setupRoomieRobotAndLock(robot2, kp2.pubkey);
+      await dao.connect(setupSigner).setupRoomieRobotAndLock(robot2, kp2.pubkey);
       expect(await dao.connectedRoomieRobotAddress()).to.equal(robot2);
       expect(await dao.roomiePqcPubkeyHash()).to.equal(ethers.keccak256(kp2.pubkey));
-      await dao.connect(masterSigner).updateDaoPqcPublicKey(kp2.pubkey);
+      await dao.connect(setupSigner).updateDaoPqcPublicKey(kp2.pubkey);
       expect(await dao.daoPqcPubkeyHash()).to.equal(ethers.keccak256(kp2.pubkey));
-      await expect(dao.connect(masterSigner).setupRoomieRobotAndLock(robot.address, "0x1234")).to.be.revertedWith("WOTS public key must be 2144 bytes");
+      await expect(dao.connect(setupSigner).setupRoomieRobotAndLock(robot.address, "0x1234")).to.be.revertedWith("WOTS public key must be 2144 bytes");
     });
 
     it("enforces the 7-day revoke delay and then becomes immutable", async function () {
-      await dao.connect(masterSigner).setupRoomieRobotAndLock(robot.address, robotKey.pubkey);
-      await expect(dao.connect(masterSigner).revokeRobotConfigUpdates()).to.be.revertedWith("Revoke delay active: 7 days after last config change");
+      await dao.connect(setupSigner).setupRoomieRobotAndLock(robot.address, robotKey.pubkey);
+      await expect(dao.connect(setupSigner).revokeRobotConfigUpdates()).to.be.revertedWith("Revoke delay active: 7 days after last config change");
       await network.provider.send("evm_increaseTime", [8 * 24 * 60 * 60]);
       await network.provider.send("evm_mine");
-      await expect(dao.connect(masterSigner).revokeRobotConfigUpdates()).to.emit(dao, "RobotConfigUpdatesRevoked");
+      await expect(dao.connect(setupSigner).revokeRobotConfigUpdates()).to.emit(dao, "RobotConfigUpdatesRevoked");
       expect(await dao.isFullyImmutable()).to.equal(true);
-      await expect(dao.connect(masterSigner).setupRoomieRobotAndLock(robot.address, robotKey.pubkey)).to.be.revertedWith("Robot configuration updates permanently locked");
-      await expect(dao.connect(masterSigner).updateDaoPqcPublicKey(robotKey.pubkey)).to.be.revertedWith("Configuration permanently locked");
-      await expect(dao.connect(masterSigner).setDisbursementsPaused(true)).to.be.revertedWith("Configuration permanently locked");
-      await expect(dao.connect(masterSigner).revokeRobotConfigUpdates()).to.be.revertedWith("Already revoked");
+      await expect(dao.connect(setupSigner).setupRoomieRobotAndLock(robot.address, robotKey.pubkey)).to.be.revertedWith("Robot configuration updates permanently locked");
+      await expect(dao.connect(setupSigner).updateDaoPqcPublicKey(robotKey.pubkey)).to.be.revertedWith("Configuration permanently locked");
+      await expect(dao.connect(setupSigner).revokeRobotConfigUpdates()).to.be.revertedWith("Already revoked");
     });
 
     it("refuses to revoke without a configured robot", async function () {
       await network.provider.send("evm_increaseTime", [8 * 24 * 60 * 60]);
       await network.provider.send("evm_mine");
-      await expect(dao.connect(masterSigner).revokeRobotConfigUpdates()).to.be.revertedWith("Robot not configured before revoke");
+      await expect(dao.connect(setupSigner).revokeRobotConfigUpdates()).to.be.revertedWith("Robot not configured before revoke");
     });
 
-    it("rotates master control in two delayed steps", async function () {
-      await expect(dao.connect(attacker).queueMasterTransfer(attacker.address)).to.be.revertedWith("Unauthorized: Master Controller only");
-      await expect(dao.connect(attacker).acceptMasterControl()).to.be.revertedWith("No pending transfer");
-      await dao.connect(masterSigner).queueMasterTransfer(owner.address);
-      expect(await dao.pendingMaster()).to.equal(owner.address);
-      await expect(dao.connect(owner).acceptMasterControl()).to.be.revertedWith("Master transfer delay active");
-      await network.provider.send("evm_increaseTime", [3 * 24 * 60 * 60]);
+    it("keeps the setup controller permanently fixed", async function () {
+      expect(await dao.PQC_SETUP_CONTROLLER()).to.equal(PQC_SETUP_CONTROLLER);
+      const names = Object.values(dao.interface.fragments)
+        .filter((f) => f.type === "function")
+        .map((f) => f.name);
+      for (const gone of ["queueMasterTransfer", "acceptMasterControl", "cancelMasterTransfer", "transferSetupController"]) {
+        expect(names, gone).to.not.include(gone);
+      }
+      await network.provider.send("evm_increaseTime", [30 * 24 * 60 * 60]);
       await network.provider.send("evm_mine");
-      await expect(dao.connect(owner).acceptMasterControl()).to.emit(dao, "MasterControlTransferred");
-      expect(await dao.masterController()).to.equal(owner.address);
-      expect(await dao.pendingMaster()).to.equal(ethers.ZeroAddress);
-      await expect(dao.connect(masterSigner).approveMember(attacker.address)).to.be.revertedWith("Unauthorized: Master Controller only");
+      expect(await dao.PQC_SETUP_CONTROLLER()).to.equal(PQC_SETUP_CONTROLLER);
     });
   });
 
@@ -319,12 +321,12 @@ describe("VerticalGrowIndiaIskonDAO - Production Test Suite (real hybrid WOTS + 
     async function prepareUnlockedAndRobot() {
       await mockOBS.setRaisedDAI(FUNDING_GOAL);
       await (await dao.checkAndUnlockFunds()).wait();
-      await dao.connect(masterSigner).setupRoomieRobotAndLock(robot.address, robotKey.pubkey);
+      await dao.connect(setupSigner).setupRoomieRobotAndLock(robot.address, robotKey.pubkey);
       await (await mockVault.mint(await dao.getAddress(), ethers.parseEther("10000"))).wait();
     }
 
     it("requires bonding unlock and system lock", async function () {
-      await dao.connect(masterSigner).setupRoomieRobotAndLock(robot.address, robotKey.pubkey);
+      await dao.connect(setupSigner).setupRoomieRobotAndLock(robot.address, robotKey.pubkey);
       await (await mockVault.mint(await dao.getAddress(), ethers.parseEther("100"))).wait();
       const id = await createApprovedProposal(ethers.parseEther("100"));
       await expect(disburse(await iskonRecipient.getAddress(), ethers.parseEther("10"), "VERTICAL_GROW_INDIA_OFFGRID", "OFFGRID VERTICAL GROW ISKON free battery", id))
@@ -332,20 +334,9 @@ describe("VerticalGrowIndiaIskonDAO - Production Test Suite (real hybrid WOTS + 
       await mockOBS.setRaisedDAI(FUNDING_GOAL);
       await dao.checkAndUnlockFunds();
       const dao2Factory = await ethers.getContractFactory("VerticalGrowIndiaIskonDAO");
-      const dao2 = await dao2Factory.deploy(await mockVault.getAddress(), robotKey.pubkey, EXPECTED_MASTER_WALLET);
+      const dao2 = await dao2Factory.deploy(await mockVault.getAddress(), robotKey.pubkey);
       await dao2.waitForDeployment();
       expect(await dao2.fundsUnlocked()).to.equal(false);
-    });
-
-    it("honors the emergency pause", async function () {
-      await prepareUnlockedAndRobot();
-      await dao.connect(masterSigner).setDisbursementsPaused(true);
-      const id = await createApprovedProposal(ethers.parseEther("100"));
-      await expect(disburse(await iskonRecipient.getAddress(), ethers.parseEther("10"), "VERTICAL_GROW_INDIA_OFFGRID", "OFFGRID VERTICAL GROW ISKON free battery", id))
-        .to.be.revertedWith("Disbursements paused");
-      await dao.connect(masterSigner).setDisbursementsPaused(false);
-      await expect(disburse(await iskonRecipient.getAddress(), ethers.parseEther("10"), "VERTICAL_GROW_INDIA_OFFGRID", "OFFGRID VERTICAL GROW ISKON free battery", id))
-        .to.emit(dao, "FundsDisbursedByRobot");
     });
 
     it("disburses with valid hybrid sig and enforces the 60-day cooldown", async function () {
@@ -431,27 +422,29 @@ describe("VerticalGrowIndiaIskonDAO - Production Test Suite (real hybrid WOTS + 
     });
   });
 
-  // ── 7. DAO attestation with master hybrid key ──────────────────────────────────────────
+  // ── 7. DAO attestation with DAO WOTS + robot ECDSA ─────────────────────────────────────
   describe("7. DAO PQC attestation", function () {
-    it("accepts master WOTS+ECDSA and increments nonce", async function () {
+    it("accepts DAO WOTS + robot ECDSA and increments nonce", async function () {
       const VaultFactory = await ethers.getContractFactory("MockERC20Vault");
       const v = await VaultFactory.deploy(); await v.waitForDeployment();
       const DAOFactory = await ethers.getContractFactory("VerticalGrowIndiaIskonDAO");
       const kp = generateWots();
-      const d2 = await DAOFactory.deploy(await v.getAddress(), kp.pubkey, owner.address);
+      const d2 = await DAOFactory.deploy(await v.getAddress(), kp.pubkey);
       await d2.waitForDeployment();
+      await d2.connect(setupSigner).setupRoomieRobotAndLock(robot.address, robotKey.pubkey);
       const data = ethers.toUtf8Bytes("offgrid ISKON action");
       const nonce = await d2.daoGovernanceNonce();
       const hash = ethers.keccak256(ethers.solidityPacked(["bytes", "uint256"], [data, nonce]));
       const nextKp = generateWots();
-      const payload = await makeHybrid(hash, kp, nextKp, owner);
+      const payload = await makeHybrid(hash, kp, nextKp, robot);
       await expect(d2.executePqcSecuredDaoAction(data, nonce, payload)).to.emit(d2, "DAOActionExecutedWithPQC");
       expect(await d2.daoPqcPubkeyHash()).to.equal(ethers.keccak256(nextKp.pubkey));
       expect(await d2.daoGovernanceNonce()).to.equal(1n);
       await expect(d2.executePqcSecuredDaoAction(data, nonce, payload)).to.be.revertedWith("Invalid DAO nonce");
     });
 
-    it("rejects a non-master ECDSA signer", async function () {
+    it("rejects a non-robot ECDSA signer", async function () {
+      await dao.connect(setupSigner).setupRoomieRobotAndLock(robot.address, robotKey.pubkey);
       const data = ethers.toUtf8Bytes("action");
       const nonce = await dao.daoGovernanceNonce();
       const hash = ethers.keccak256(ethers.solidityPacked(["bytes", "uint256"], [data, nonce]));
@@ -459,7 +452,7 @@ describe("VerticalGrowIndiaIskonDAO - Production Test Suite (real hybrid WOTS + 
       const digest = ethers.keccak256(ethers.solidityPacked(["bytes32", "bytes32"], [hash, ethers.keccak256(next.pubkey)]));
       const payload = ethers.concat([signWots(digest, robotKey.sk), robotKey.pubkey, next.pubkey, await attacker.signMessage(ethers.getBytes(digest))]);
       await expect(dao.executePqcSecuredDaoAction(data, nonce, payload))
-        .to.be.revertedWith("DAO PQC Failure: hybrid WOTS+ECDSA invalid or signer not master");
+        .to.be.revertedWith("DAO PQC Failure: hybrid WOTS+ECDSA invalid or signer not robot");
     });
   });
 

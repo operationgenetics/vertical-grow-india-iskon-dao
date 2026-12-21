@@ -10,7 +10,7 @@ pragma solidity ^0.8.24;
  *      This is a genuine hash-based (post-quantum secure against Shor's algorithm) signature
  *      scheme. It is used as the PQC half of the DAO's hybrid authorization: a disbursement
  *      requires BOTH a valid WOTS signature bound to the stored PQC public-key commitment
- *      AND a classical secp256k1 ECDSA signature from the configured robot/master address.
+ *      AND a classical secp256k1 ECDSA signature from the configured robot address.
  *
  *      One-time use is enforced by the DAO's monotonically increasing nonces: a WOTS key pair
  *      is only ever used to sign one message hash (nonce-bound).
