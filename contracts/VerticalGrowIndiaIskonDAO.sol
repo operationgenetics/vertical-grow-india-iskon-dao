@@ -41,6 +41,10 @@ contract VerticalGrowIndiaIskonDAO {
     uint256 public constant MAX_BIMONTHLY_BPS = 1000;
     uint256 public constant MAX_MILESTONES = 24;
 
+    // --- Hardcoded off-grid + water + approved asset manifest (spec) ---
+    string public constant OFFGRID_WATER_SYSTEM = "Offgrid Vertical farm alkaline water atmospheric generation / Watergen / carbonation and alkalizer";
+    string public constant APPROVED_ASSETS_MANIFEST = "Jackfruit, Sweet potatoes, Cutie oranges, Rice, Kale, Spinach, Avacados, Kiwis, Limes, Lemons, Pineapple, Ashwaganda, Lionsmane, Portobello, Shiitake mushroom, Egg laying hens, Irish moss /chondrus crispus, Wheat, Watermelon, Banana, Cantaloupe, Mango, Watergen / carbonation and alkalizer, Monk fruit, Almonds /equiment to make almond milk, Cherrys, Mandarins, Coconut, Pumpkin, Monk fruit, Cinnamon, Ginger, Nutmeg, Cloves, Vanilla planifolia, Goats, Sheep, Potato's, Tomatoes, Wheat, Cocao, Red seaweed, Chickpeas, Apples, Grapes, Onion, Garlic, Capsicum annuum plant, Pepper, Cucumbers, Parsley, Chives, Molasses, Nannochloropsis oceanica, Spirulina (Cyanobacteria), Ginger, Long pepper (Pippali), Black pepper, Haritaki, Bibhitaki, Amla, Cumin, Fennel, Coriander, Ajwain (carom seed), Mustard seed, Rock salt (used medicinally), Neem, Turmeric, Guduchi, Manjistha, Kutki, Aloe vera, Triphala (formula), Giloy (same as Guduchi), Daruharidra (tree turmeric), Sariva (Indian sarsaparilla), Ashwagandha, Brahmi, Shankhpushpi, Vacha (calamus), Jatamansi, Tagara (valerian type), Tulsi, Mandukaparni (Gotu kola), Shatavari, Ghee-based herbal preparations, Bala (Sida cordifolia), Vidari kand, Licorice, Vasaka (Adhatoda), Haridra (turmeric), Kantakari, Bharangi, Nirgundi, Shallaki (Boswellia), Guggulu, Eranda (castor plant), Dashmoola group (10-root formula), Ashoka tree bark, Lodhra, Kumari (aloe vera), Dashmoola components, Sandalwood, Khadira (acacia), Haridra, Arjuna bark, Punarnava, Bhringraj, Amalaki (Amla), Gokshura, Shyonaka, Patala, Agnimantha, Gambhari";
+
     // --- Robot / PQC state ---
     address public robotAdmin;
     address public roomieRobot;
