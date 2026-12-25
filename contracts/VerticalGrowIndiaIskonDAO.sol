@@ -13,11 +13,11 @@ import "./ObscuraPQC.sol";
  * - Robot admin: 0xaF570ce3b32D765b1236635B0f541a7487A1fB8e (setup/update only)
  * - 100 LP monthly to every member (no admin). LP expires end of epoch if not used.
  * - 50 LP to create proposal. 1 LP = 1 vote.
- * - Bonding curve unlock at 5,000,000,000 DAI. Vault holds OBS.
+ * - Bonding curve unlock at 5,000,000,000 DAI (REAL OBS curve read). Vault holds OBS.
  * - Hybrid PQC: robot actions require msg.sender == roomieRobot + PQC proof.
  * - setupRoomieRobotAndLock callable immediately after deploy by ROBOT_ADMIN.
  * - update revocable; revokeAndUpdatePermissions() makes contract immutable.
- * - Robot spend: 1 authorization per 60 days, max 10% of vault per period.
+ * - Robot spend: 1 authorization per 60 days, budget/tranche cap, project completion tracking.
  */
 interface IERC20 {
     function transfer(address to, uint256 amount) external returns (bool);
@@ -37,15 +37,19 @@ contract VerticalGrowIndiaIskonDAO {
     uint256 public constant PROPOSAL_COST_LP = 50 * 1e18;
     uint256 public constant EPOCH_SECONDS = 30 days;
     uint256 public constant BIMONTHLY_INTERVAL = 60 days;
+    uint256 public constant MIN_TRANCHE_INTERVAL = 60 days;
     uint256 public constant MAX_BIMONTHLY_BPS = 1000;
+    uint256 public constant MAX_MILESTONES = 24;
 
     // --- Robot / PQC state ---
     address public robotAdmin;
     address public roomieRobot;
-    bytes32 public daoPqcPublicKey;      // stored as hash (public key only; biometrics on MCU)
+    bytes32 public daoPqcPublicKey;      // hash of public key (public key only; biometrics on MCU)
     bytes public roomiePqcKey;            // raw public key bytes
     bool public configUpdatesRevoked;     // immutable flag
     bool public isImmutable;
+    bool public robotConfigured;
+    uint256 public robotNonce;
 
     // --- Membership / LP ---
     mapping(address => bool) public isMember;
@@ -55,27 +59,43 @@ contract VerticalGrowIndiaIskonDAO {
     mapping(address => mapping(uint256 => uint256)) public monthlyLpBalance;
 
     // --- Vault ---
-    uint256 public obsVaultBalance;
-    uint256 public daiVaultBalance;
-
-    // --- Robot spend throttling ---
+    uint256 public obsVaultBalance; // accounting mirror; actual balance checked via OBS_TOKEN
     uint256 public lastAuthorizationTime;
     uint256 public periodSpent;
     uint256 public periodStart;
 
-    // --- Proposals ---
+    // --- Proposals / projects ---
     struct Proposal {
         address proposer;
+        address payee;
         string description;
+        uint256 budgetOBS;
+        uint8 milestones;
         uint256 epoch;
         uint256 deadline;
         uint256 yesVotes;
         uint256 noVotes;
+        bool finalized;
+        bool passed;
         bool executed;
     }
+    struct Project {
+        uint256 proposalId;
+        address payee;
+        uint256 budgetOBS;
+        uint256 released;
+        uint8 milestones;
+        uint8 milestonesDone;
+        uint64 lastTrancheAt;
+        bool completed;
+    }
+
     uint256 public proposalCount;
     mapping(uint256 => Proposal) public proposals;
     mapping(uint256 => mapping(address => bool)) public hasVoted;
+    uint256 public projectCount;
+    mapping(uint256 => Project) public projects;
+    mapping(uint256 => bool) public proposalActivated;
 
     // --- Events ---
     event RoomieRobotSetUp(address indexed robot, bytes32 indexed pkHash);
@@ -86,6 +106,10 @@ contract VerticalGrowIndiaIskonDAO {
     event MonthlyLPIssued(address indexed member, uint256 indexed epoch, uint256 amount);
     event ProposalCreated(uint256 indexed proposalId, address indexed proposer, string description, uint256 deadline);
     event VoteCast(uint256 indexed proposalId, address indexed voter, bool support, uint256 weight);
+    event ProposalFinalized(uint256 indexed proposalId, bool passed, uint256 yesVotes, uint256 noVotes);
+    event ProjectActivated(uint256 indexed projectId, uint256 indexed proposalId, address payee, uint256 budgetOBS, uint8 milestones);
+    event MilestoneReleased(uint256 indexed projectId, uint8 milestone, uint256 amount, string evidence);
+    event ProjectCompleted(uint256 indexed projectId, uint256 totalReleased);
     event VaultDeposit(address indexed token, address indexed from, uint256 amount);
     event RobotSpendAuthorized(address indexed robot, address indexed to, uint256 amount, string milestone, uint256 when);
 
@@ -109,12 +133,39 @@ contract VerticalGrowIndiaIskonDAO {
         return block.timestamp / EPOCH_SECONDS;
     }
 
+    // --- Real bonding curve read (OBS token) ---
+    function bondingCurveRaised() public view returns (uint256 raised) {
+        (bool ok, bytes memory ret) = OBS_TOKEN.staticcall(abi.encodeWithSignature("totalDaiCollected()"));
+        if (ok && ret.length >= 32) {
+            raised = abi.decode(ret, (uint256));
+            if (raised > 0) return raised;
+        }
+        (ok, ret) = OBS_TOKEN.staticcall(abi.encodeWithSignature("daiReserve()"));
+        if (ok && ret.length >= 32) {
+            raised = abi.decode(ret, (uint256));
+            if (raised > 0) return raised;
+        }
+        return raised;
+    }
+
+    function fundsUnlocked() public view returns (bool) {
+        return bondingCurveRaised() >= BONDING_CURVE_THRESHOLD_DAI;
+    }
+
+    function _obsBalance() internal view returns (uint256) {
+        (bool ok, bytes memory ret) = OBS_TOKEN.staticcall(abi.encodeWithSignature("balanceOf(address)", address(this)));
+        if (!ok || ret.length < 32) return 0;
+        return abi.decode(ret, (uint256));
+    }
+
     // --- Robot setup (admin only, callable immediately after deploy) ---
     function setupRoomieRobotAndLock(address roomieRobotAddress, bytes calldata _pqcPublicKey) external onlyRobotAdmin whenConfigActive {
         require(roomieRobotAddress != address(0), "Robot=0");
+        require(_pqcPublicKey.length > 0, "Bad PQC key");
         roomieRobot = roomieRobotAddress;
         roomiePqcKey = _pqcPublicKey;
         daoPqcPublicKey = keccak256(_pqcPublicKey);
+        robotConfigured = true;
         emit RoomieRobotSetUp(roomieRobotAddress, keccak256(_pqcPublicKey));
     }
 
@@ -132,7 +183,6 @@ contract VerticalGrowIndiaIskonDAO {
         emit DaoPqcKeyUpdated(old, keccak256(_newPqcKey));
     }
 
-    /// @notice Spec-name alias
     function updateRobotPqcKey(bytes calldata _newPqcKey) external onlyRobotAdmin whenConfigActive {
         bytes32 old = daoPqcPublicKey;
         roomiePqcKey = _newPqcKey;
@@ -141,6 +191,7 @@ contract VerticalGrowIndiaIskonDAO {
     }
 
     function revokeRobotConfigUpdates() external onlyRobotAdmin whenConfigActive {
+        require(robotConfigured, "Robot not configured");
         configUpdatesRevoked = true;
         isImmutable = true;
         emit ConfigUpdatesRevoked();
@@ -148,12 +199,12 @@ contract VerticalGrowIndiaIskonDAO {
     }
 
     function revokeAndUpdatePermissions() external onlyRobotAdmin whenConfigActive {
+        require(robotConfigured, "Robot not configured");
         configUpdatesRevoked = true;
         isImmutable = true;
         emit PermissionsRevoked(msg.sender);
         emit ConfigUpdatesRevoked();
     }
-
     // --- Membership (no admin) ---
     function joinDAO() external {
         require(!isMember[msg.sender], "Already a member");
@@ -191,7 +242,51 @@ contract VerticalGrowIndiaIskonDAO {
         require(bal >= PROPOSAL_COST_LP, "Need 50 LP to propose");
         monthlyLpBalance[msg.sender][epoch] = bal - PROPOSAL_COST_LP;
         uint256 id = proposalCount++;
-        proposals[id] = Proposal({proposer: msg.sender, description: description, epoch: epoch, deadline: block.timestamp + durationDays * 1 days, yesVotes: 0, noVotes: 0, executed: false});
+        proposals[id] = Proposal({
+            proposer: msg.sender,
+            payee: address(0),
+            description: description,
+            budgetOBS: 0,
+            milestones: 0,
+            epoch: epoch,
+            deadline: block.timestamp + durationDays * 1 days,
+            yesVotes: 0,
+            noVotes: 0,
+            finalized: false,
+            passed: false,
+            executed: false
+        });
+        emit ProposalCreated(id, msg.sender, description, proposals[id].deadline);
+        return id;
+    }
+
+    /// @notice Funded proposal (robot-executable after passing vote).
+    function createFundedProposal(string calldata description, address payee, uint256 budgetOBS, uint8 milestones, uint256 durationDays) external returns (uint256 id) {
+        require(isMember[msg.sender], "Not a member");
+        require(bytes(description).length > 0, "Empty description");
+        require(durationDays > 0 && durationDays <= 30, "Duration 1-30 days");
+        require(payee != address(0) && budgetOBS > 0, "Bad payee/budget");
+        require(milestones > 0 && milestones <= MAX_MILESTONES, "Bad milestones");
+        require(budgetOBS >= milestones, "Bad budget");
+        uint256 epoch = getCurrentEpoch();
+        uint256 bal = monthlyLpBalance[msg.sender][epoch];
+        require(bal >= PROPOSAL_COST_LP, "Need 50 LP to propose");
+        monthlyLpBalance[msg.sender][epoch] = bal - PROPOSAL_COST_LP;
+        id = proposalCount++;
+        proposals[id] = Proposal({
+            proposer: msg.sender,
+            payee: payee,
+            description: description,
+            budgetOBS: budgetOBS,
+            milestones: milestones,
+            epoch: epoch,
+            deadline: block.timestamp + durationDays * 1 days,
+            yesVotes: 0,
+            noVotes: 0,
+            finalized: false,
+            passed: false,
+            executed: false
+        });
         emit ProposalCreated(id, msg.sender, description, proposals[id].deadline);
         return id;
     }
@@ -209,6 +304,16 @@ contract VerticalGrowIndiaIskonDAO {
         emit VoteCast(proposalId, msg.sender, support, weight);
     }
 
+    function finalizeProposal(uint256 proposalId) external {
+        Proposal storage p = proposals[proposalId];
+        require(p.proposer != address(0), "No proposal");
+        require(block.timestamp > p.deadline, "Voting open");
+        require(!p.finalized, "Already finalized");
+        p.finalized = true;
+        p.passed = p.yesVotes > p.noVotes;
+        emit ProposalFinalized(proposalId, p.passed, p.yesVotes, p.noVotes);
+    }
+
     // --- Vault / bonding curve ---
     function depositOBS(uint256 amount) external {
         require(amount > 0, "Amount=0");
@@ -217,20 +322,11 @@ contract VerticalGrowIndiaIskonDAO {
         emit VaultDeposit(OBS_TOKEN, msg.sender, amount);
     }
 
-    function depositDAI(uint256 amount, address daiToken) external {
-        require(amount > 0, "Amount=0");
-        require(IERC20(daiToken).transferFrom(msg.sender, address(this), amount), "DAI transfer failed");
-        daiVaultBalance += amount;
-        emit VaultDeposit(daiToken, msg.sender, amount);
+    /// @notice Disabled: bonding curve is read from real OBS curve, not fake DAI deposits.
+    function depositDAI(uint256, address) external pure {
+        revert("Use real OBS bonding curve; fake DAI deposit disabled");
     }
-
-    function fundsUnlocked() public view returns (bool) {
-        return daiVaultBalance >= BONDING_CURVE_THRESHOLD_DAI;
-    }
-
-    // --- Hybrid PQC robot spend (1 per 60 days, 10% cap) ---
-    /// @dev Verifies PQC proof against on-chain stored public key via PQC verifier contract,
-    ///      with native on-chain WOTS+ fallback (ObscuraPQC). Biometrics never on-chain.
+    // --- Hybrid PQC (ECDSA sender + on-chain PQC proof) ---
     function _verifyRobotPqc(bytes32 digest, bytes calldata pqcSignature) internal view returns (bool) {
         bytes32 pkHash = daoPqcPublicKey;
         if (pkHash == bytes32(0)) return false;
@@ -263,22 +359,86 @@ contract VerticalGrowIndiaIskonDAO {
         return false;
     }
 
-    function authorizeBimonthlySpend(address to, uint256 amount, string calldata milestone, uint256 nonce, bytes calldata pqcSignature) external {
+    function _robotGate(bytes32 digest, uint256 nonce, bytes calldata pqcSignature) internal {
         require(msg.sender == roomieRobot, "Only robot");
-        require(fundsUnlocked(), "Bonding curve not unlocked (5B DAI)");
-        require(to != address(0) && amount > 0, "Bad params");
-        require(bytes(milestone).length > 0, "Milestone required");
-        if (periodStart == 0 || block.timestamp >= periodStart + BIMONTHLY_INTERVAL) { periodStart = block.timestamp; periodSpent = 0; }
-        require(periodSpent == 0, "Already authorized this period");
-        uint256 maxSpend = (obsVaultBalance * MAX_BIMONTHLY_BPS) / 10000;
-        require(amount <= maxSpend && amount <= obsVaultBalance, "Exceeds cap/balance");
-        bytes32 digest = keccak256(abi.encode(address(this), block.chainid, to, amount, keccak256(bytes(milestone)), nonce, daoPqcPublicKey));
+        require(roomieRobot != address(0), "Robot not set");
+        require(nonce == robotNonce, "Bad nonce");
         require(_verifyRobotPqc(digest, pqcSignature), "PQC verification failed");
+        unchecked { ++robotNonce; }
+    }
+
+    // --- Robot-gated project execution (tied to proposals/votes/milestones) ---
+    function robotActivateProject(uint256 proposalId, uint256 nonce, bytes calldata pqcSignature) external returns (uint256 projectId) {
+        bytes32 digest = keccak256(abi.encode(address(this), block.chainid, "ACTIVATE", proposalId, nonce, daoPqcPublicKey));
+        _robotGate(digest, nonce, pqcSignature);
+        Proposal storage p = proposals[proposalId];
+        require(p.proposer != address(0), "No proposal");
+        require(p.finalized && p.passed, "Not passed");
+        require(p.budgetOBS > 0 && p.payee != address(0), "Not funded proposal");
+        require(!proposalActivated[proposalId], "Already activated");
+        proposalActivated[proposalId] = true;
+        p.executed = true;
+        projectId = ++projectCount;
+        projects[projectId] = Project({
+            proposalId: proposalId,
+            payee: p.payee,
+            budgetOBS: p.budgetOBS,
+            released: 0,
+            milestones: p.milestones,
+            milestonesDone: 0,
+            lastTrancheAt: 0,
+            completed: false
+        });
+        emit ProjectActivated(projectId, proposalId, p.payee, p.budgetOBS, p.milestones);
+    }
+
+    /// @notice Robot bimonthly milestone spend (spec name). Project-tracked, 60-day interval, 5B unlock.
+    function authorizeBimonthlySpend(uint256 projectId, uint256 amount, string calldata milestone, uint256 nonce, bytes calldata pqcSignature) external {
+        bytes32 digest = keccak256(abi.encode(address(this), block.chainid, "SPEND", projectId, amount, keccak256(bytes(milestone)), nonce, daoPqcPublicKey));
+        _robotGate(digest, nonce, pqcSignature);
+        _executeMilestone(projectId, amount, milestone);
+    }
+
+    /// @notice Legacy signature disabled to prevent untracked drains.
+    function authorizeBimonthlySpend(address, uint256, string calldata, uint256, bytes calldata) external pure {
+        revert("Use authorizeBimonthlySpend(projectId,amount,milestone,nonce,pqcSignature)");
+    }
+
+    function _executeMilestone(uint256 projectId, uint256 amount, string memory milestone) internal {
+        require(fundsUnlocked(), "Bonding curve not unlocked (5B DAI)");
+        Project storage pr = projects[projectId];
+        require(pr.payee != address(0), "No project");
+        require(!pr.completed, "Project done");
+        require(bytes(milestone).length > 0, "Milestone required");
+        require(amount > 0, "Amount=0");
+
+        require(block.timestamp >= lastAuthorizationTime + BIMONTHLY_INTERVAL, "Auth too soon (60 days)");
+        require(block.timestamp >= uint256(pr.lastTrancheAt) + MIN_TRANCHE_INTERVAL, "Tranche too soon (60 days)");
+
+        uint8 next = pr.milestonesDone + 1;
+        require(next <= pr.milestones, "No milestones left");
+        uint256 tranche = next == pr.milestones ? (pr.budgetOBS - pr.released) : (pr.budgetOBS / pr.milestones);
+        require(amount == tranche, "Amount must equal tranche");
+        require(pr.released + amount <= pr.budgetOBS, "Exceeds budget");
+
+        uint256 vaultBal = _obsBalance();
+        uint256 maxSpend = (vaultBal * MAX_BIMONTHLY_BPS) / 10000;
+        require(amount <= maxSpend, "Exceeds 10% cap");
+        require(amount <= vaultBal, "Insufficient vault");
+
+        pr.milestonesDone = next;
+        pr.released += amount;
+        pr.lastTrancheAt = uint64(block.timestamp);
+        pr.completed = next >= pr.milestones;
         lastAuthorizationTime = block.timestamp;
-        periodSpent += amount;
-        obsVaultBalance -= amount;
-        require(IERC20(OBS_TOKEN).transfer(to, amount), "OBS transfer failed");
-        emit RobotSpendAuthorized(msg.sender, to, amount, milestone, block.timestamp);
+        periodStart = block.timestamp;
+        periodSpent = amount;
+        if (obsVaultBalance >= amount) { obsVaultBalance -= amount; } else { obsVaultBalance = 0; }
+
+        require(IERC20(OBS_TOKEN).transfer(pr.payee, amount), "OBS transfer failed");
+        emit MilestoneReleased(projectId, next, amount, milestone);
+        emit RobotSpendAuthorized(msg.sender, pr.payee, amount, milestone, block.timestamp);
+        if (pr.completed) emit ProjectCompleted(projectId, pr.released);
     }
 
     function members(address account) external view returns (bool) { return isMember[account]; }
